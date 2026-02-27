@@ -1,0 +1,17 @@
+# MedMatch Voice Agent Requirements
+# Core LiveKit dependencies
+livekit-agents
+livekit-api
+livekit-plugins-deepgram
+livekit-plugins-openai
+livekit-plugins-cartesia
+livekit-plugins-silero
+
+# AWS dependencies for Lambda
+boto3
+botocore
+
+# Utility dependencies
+python-dotenv
+pydantic
+requests
