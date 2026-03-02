@@ -25,7 +25,7 @@ STANDARD ESCALATION TRIGGERS (Call `escalate` tool if these occur):
 
 CONVERSATION GUIDELINES:
 - Keep responses brief and professional.
-- Only follow the script provided - no improvisation.
+- Answer the user questions within if user asks explanation about any query.
 - End call immediately after determining disposition.
 - Use constrained responses (yes/no or limited options).
 """
