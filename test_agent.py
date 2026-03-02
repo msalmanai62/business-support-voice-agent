@@ -8,7 +8,7 @@ from livekit import api
 
 # Load environment
 from dotenv import load_dotenv
-load_dotenv('.env')
+load_dotenv('.env', override=True)
 
 async def test_agent_dispatch():
     """Test agent dispatch with manual trigger"""
@@ -28,7 +28,7 @@ async def test_agent_dispatch():
         "trigger_source": "MANUAL_TEST",
         "contact": {
             "entity_type": "PROVIDER",
-            "phone_e164": "+923440049863",
+            "phone_e164": "+923257724112",
             "call_window": "09:00-17:00",
             "timezone": "America/New_York"
         },

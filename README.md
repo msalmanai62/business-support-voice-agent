@@ -85,12 +85,35 @@ Complete library of approved scripts including:
 
 ## Installation
 
-1. **Install Dependencies**:
+> **Note**: This project now uses [uv](https://docs.astral.sh/uv/) for fast, reliable Python package management with Python 3.11.
+
+### Prerequisites
+
+1. **Install uv** (if not already installed):
    ```bash
-   pip install -r requirements.txt
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   source ~/.local/bin/env  # Add uv to PATH
    ```
 
-2. **Set Environment Variables**:
+### Setup
+
+1. **Install Dependencies**:
+   ```bash
+   # uv automatically creates a virtual environment and installs all dependencies
+   uv sync
+   ```
+   This will:
+   - Create a `.venv` virtual environment with Python 3.11
+   - Install all dependencies from `pyproject.toml`
+   - Generate/update `uv.lock` for reproducible builds
+
+2. **Activate Virtual Environment** (if needed):
+   ```bash
+   source .venv/bin/activate
+   # Or use: uv run <command> to run commands in the environment
+   ```
+
+3. **Set Environment Variables**:
    ```bash
    export LIVEKIT_URL="wss://your-livekit-cloud.livekit.cloud"
    export LIVEKIT_API_KEY="your-api-key"
@@ -100,20 +123,34 @@ Complete library of approved scripts including:
    export CARTESIA_API_KEY="your-cartesia-key"
    ```
 
-3. **Deploy Agent**:
+4. **Deploy Agent**:
    ```bash
    # Deploy to LiveKit Cloud
-   lk agent deploy medmatch_voice_agent/agent.py
+   uv run lk agent deploy medmatch_voice_agent/agent.py
    ```
 
-4. **Configure SIP Trunk**:
+5. **Configure SIP Trunk**:
    ```bash
    # Create outbound trunk (example with LiveKit Phone Numbers)
-   lk sip outbound create --name "MedMatch-Outbound" --number "+18005550000"
+   uv run lk sip outbound create --name "MedMatch-Outbound" --number "+18005550000"
    
    # Create dispatch rule
-   python medmatch_voice_agent/deploy.py
+   uv run python medmatch_voice_agent/deploy.py
    ```
+
+### Development Commands
+
+```bash
+# Add a new dependency
+uv add package-name
+
+# Run commands in the virtual environment
+uv run python script.py
+uv run pytest
+
+# Update all dependencies
+uv sync --upgrade
+```
 
 ## Usage
 
@@ -145,7 +182,8 @@ Deploy the Lambda handler and trigger with SQS messages:
     "retry_interval_minutes": 60,
     "timebox_hours": 48
   },
-  "attempt_number": 1
+  "attempt_number": 1,
+  "sip_trunk_id": "ST_your_trunk_id_here"
 }
 ```
 
@@ -213,13 +251,13 @@ The system supports 30+ disposition codes including:
 
 ```bash
 # Test script registry
-python -c "from medmatch_voice_agent.script_registry import get_all_script_ids; print(get_all_script_ids())"
+uv run python -c "from medmatch_voice_agent.script_registry import get_all_script_ids; print(get_all_script_ids())"
 
 # Test Lambda handler locally  
-python medmatch_voice_agent/lambda_handler.py
+uv run python medmatch_voice_agent/lambda_handler.py
 
 # Test deployment tools
-python medmatch_voice_agent/deploy.py
+uv run python medmatch_voice_agent/deploy.py
 ```
 
 ## Compliance Notes

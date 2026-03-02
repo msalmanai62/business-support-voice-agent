@@ -19,8 +19,8 @@ This guide shows how to test the MedMatch Voice Agent framework manually without
 
 ### Installation
 ```bash
-# Clone and install dependencies
-pip install -r requirements.txt
+# Install dependencies using uv
+uv sync
 
 # Set up LiveKit CLI
 brew install livekit-cli  # macOS
@@ -49,7 +49,7 @@ CARTESIA_API_KEY=your-cartesia-key
 
 ### 2. Download Model Files
 ```bash
-python -c "
+uv run python -c "
 from livekit.plugins import silero
 import asyncio
 asyncio.run(silero.VAD.load())
@@ -66,7 +66,7 @@ asyncio.run(silero.VAD.load())
 cd /path/to/medmatch-voice-agent
 
 # Start agent in dev mode
-python medmatch_voice_agent/agent.py dev
+uv run python medmatch_voice_agent/agent.py dev
 ```
 
 #### 2. Create Test Voice Trigger
@@ -194,7 +194,7 @@ if __name__ == "__main__":
 
 Run the test:
 ```bash
-python manual_test.py
+uv run python manual_test.py
 ```
 
 ## Testing Different Scripts
@@ -328,7 +328,7 @@ if __name__ == "__main__":
 
 1. **Start Agent in Dev Mode:**
    ```bash
-   python medmatch_voice_agent/agent.py dev
+   uv run python medmatch_voice_agent/agent.py dev
    ```
 
 2. **Open Playground:**
@@ -345,7 +345,7 @@ if __name__ == "__main__":
 
 ```bash
 # Start agent in console mode for terminal-based testing
-python medmatch_voice_agent/agent.py console
+uv run python medmatch_voice_agent/agent.py console
 
 # You can speak directly to the agent through your microphone
 ```
@@ -443,7 +443,7 @@ for disposition in script.allowed_dispositions:
 #### 1. Agent Not Starting
 ```bash
 # Check environment variables
-python -c "import os; print('URL:', os.environ.get('LIVEKIT_URL'))"
+uv run python -c "import os; print('URL:', os.environ.get('LIVEKIT_URL'))"
 
 # Verify API keys
 lk token create --identity test --room test-room
@@ -460,7 +460,7 @@ lk token create --identity test --room test-room
 - Test with simpler responses first
 
 #### 4. Function Tools Not Working
-- Check LiveKit Agents version: `pip show livekit-agents`
+- Check LiveKit Agents version: `uv run pip show livekit-agents`
 - Verify function tool decorators are correct
 - Check for async/await issues
 
@@ -487,7 +487,7 @@ logging.basicConfig(level=logging.DEBUG)
 ### Test Script Validation
 ```bash
 # Verify all scripts are valid
-python -c "
+uv run python -c "
 from medmatch_voice_agent.script_registry import get_all_script_ids, get_script
 for script_id in get_all_script_ids():
     script = get_script(script_id)

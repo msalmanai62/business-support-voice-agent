@@ -25,14 +25,14 @@ from livekit.agents import (
 )
 from livekit.plugins import deepgram, openai, cartesia, silero
 
-from .models import (
+from medmatch_voice_agent.models import (
     VoiceTrigger, 
     VoiceOutcome, 
     AuditInfo, 
     Disposition,
     Context
 )
-from .script_registry import get_script, is_script_allowed, GLOBAL_RULES
+from medmatch_voice_agent.script_registry import get_script, is_script_allowed, GLOBAL_RULES
 
 logger = logging.getLogger(__name__)
 
