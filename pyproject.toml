@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     # Core LiveKit dependencies
-    "livekit-agents",
+    "livekit-agents[google]",
     "livekit-api",
     "livekit-plugins-deepgram",
     "livekit-plugins-openai",
@@ -19,8 +19,7 @@ dependencies = [
     "python-dotenv",
     "pydantic",
     "requests",
-    "livekit-plugins-turn-detector>=1.4.3",
-    "livekit-plugins-google>=1.4.3",
+    "livekit-plugins-turn-detector>=1.4.3"
 ]
 
 [build-system]

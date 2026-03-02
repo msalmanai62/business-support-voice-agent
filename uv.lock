@@ -1096,6 +1096,9 @@ wheels = [
 codecs = [
     { name = "numpy" },
 ]
+google = [
+    { name = "livekit-plugins-google" },
+]
 images = [
     { name = "pillow" },
 ]
@@ -1347,11 +1350,10 @@ source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "botocore" },
-    { name = "livekit-agents" },
+    { name = "livekit-agents", extra = ["google"] },
     { name = "livekit-api" },
     { name = "livekit-plugins-cartesia" },
     { name = "livekit-plugins-deepgram" },
-    { name = "livekit-plugins-google" },
     { name = "livekit-plugins-openai" },
     { name = "livekit-plugins-silero" },
     { name = "livekit-plugins-turn-detector" },
@@ -1364,11 +1366,10 @@ dependencies = [
 requires-dist = [
     { name = "boto3" },
     { name = "botocore" },
-    { name = "livekit-agents" },
+    { name = "livekit-agents", extras = ["google"] },
     { name = "livekit-api" },
     { name = "livekit-plugins-cartesia" },
     { name = "livekit-plugins-deepgram" },
-    { name = "livekit-plugins-google", specifier = ">=1.4.3" },
     { name = "livekit-plugins-openai" },
     { name = "livekit-plugins-silero" },
     { name = "livekit-plugins-turn-detector", specifier = ">=1.4.3" },

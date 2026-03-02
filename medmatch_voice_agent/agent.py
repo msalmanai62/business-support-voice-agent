@@ -6,6 +6,7 @@ Core agent implementation using LiveKit Agents framework
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
@@ -22,7 +23,7 @@ from livekit.agents import (
     room_io,
     JobProcess,
 )
-from livekit.plugins import deepgram, cartesia, silero
+from livekit.plugins import deepgram, cartesia, silero, google
 
 from medmatch_voice_agent.models import (
     VoiceTrigger, 
@@ -246,7 +247,44 @@ server = AgentServer()
 
 
 def prewarm(proc: JobProcess):
-    proc.userdata["vad"] = silero.VAD.load()
+    """Prewarm models and connections for faster response times"""
+    # Preload VAD model with optimized settings for faster detection
+    vad = silero.VAD.load(
+        min_speech_duration = 0.05,
+        min_silence_duration = 0.2,
+        )
+    proc.userdata["vad"] = vad
+
+
+    proc.userdata['llm'] = google.LLM(
+            model="gemini-2.5-flash-lite",
+            thinking_config={
+                'include_thoughts': False,
+                'thinking_budget': 0
+            }
+        ),
+    
+
+    # Preload and cache STT connection with streaming optimizations
+    proc.userdata["stt"] = deepgram.STT(
+        model="nova-3",
+        language="multi",
+        interim_results=True,   # Enable streaming results
+        punctuate=True,
+        smart_format=True,      # Faster processing
+        endpointing_ms=200,        # Faster endpoint detection (ms)
+        vad_events=True,        # Enable VAD events for faster processing
+    )
+    
+    # Preload and cache TTS connection with speed optimizations
+    proc.userdata["tts"] = cartesia.TTS(
+        model='sonic-2',
+        encoding = "pcm_s16le",
+        # Additional speed optimizations
+        sample_rate=16000,
+        speed=1.0,              # Slightly faster speech
+        emotion=["Neutral"],    # Single emotion for faster processing
+    )
 
 server.setup_fnc = prewarm
 
@@ -308,12 +346,34 @@ async def medmatch_agent(ctx: agents.JobContext):
     elif not phone_number:
         logger.info("No phone number provided - agent will handle inbound calls only")
 
-    # Create agent session with STT-LLM-TTS pipeline
     session = AgentSession(
-        stt=deepgram.STT(model="nova-3", language="multi"),
-        llm="google/gemini-2.5-flash-lite",
-        tts=cartesia.TTS(model='sonic-2'),
-        vad=ctx.proc.userdata['vad'],
+        llm = google.LLM(
+            model="gemini-2.5-flash-lite",
+            thinking_config={
+                'include_thoughts': False,
+                'thinking_budget': 0
+            }
+        ),
+
+        stt = deepgram.STT(
+            model="nova-3",
+            language="multi",
+            interim_results=True,
+            punctuate=True,
+            smart_format=True,
+            endpointing_ms=200,
+            vad_events=True,
+        ),
+    
+        tts = cartesia.TTS(
+            model='sonic-2',
+            encoding = "pcm_s16le",
+            # Additional speed optimizations
+            sample_rate=16000,
+            speed=1.0,      
+            emotion=["Neutral"],    # Single emotion for faster processing
+        ),
+        vad=ctx.proc.userdata['vad'],  # Use prewarmed VAD instance
         turn_detection=EnglishModel(),
     )
 
