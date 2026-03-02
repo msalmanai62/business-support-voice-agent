@@ -263,7 +263,7 @@ async def medmatch_agent(ctx: agents.JobContext):
         logger.info(f"Processing voice trigger for script: {voice_trigger.script_id}")
     except Exception as e:
         logger.warning(f"Failed to parse voice trigger. It may be console mode")
-        with open('example.json', 'r') as f:
+        with open('example_voice_trigger.json', 'r') as f:
             voice_trigger = json.load(f)
             voice_trigger = VoiceTrigger.from_json(json.dumps(voice_trigger))
         # return
