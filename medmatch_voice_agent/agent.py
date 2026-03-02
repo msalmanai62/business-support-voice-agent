@@ -91,6 +91,13 @@ class MedMatchAgent(Agent):
         """
         super().__init__(instructions=instructions)
 
+    async def on_enter(self) -> None:
+        """Called when the agent is first activated."""
+        logger.info("MedMatch activated")
+
+        greeting_instructions = "Greet the user!"
+        await self.session.generate_reply(instructions=greeting_instructions)
+
 
     @agents.function_tool(description="Terminates the call with a structured disposition code. Use this to end the conversation AFTER confirming the final outcome with the user.")
     async def end_call(
@@ -236,27 +243,12 @@ async def medmatch_agent(ctx: agents.JobContext):
         logger.info("No phone number provided - agent will handle inbound calls only")
 
     session = AgentSession(
-        llm = google.LLM(
-            model="gemini-3-flash-preview", # gemini-2.5-flash-lite
-            thinking_config={
-                'include_thoughts': False,
-                'thinking_budget': 0, 
-                'thinking_level': 'low',
-            }
-        ),
-        stt = deepgram.STT(
-            model="nova-3",
-            language="multi",
-            interim_results=True,
-            punctuate=True,
-            smart_format=True,
-            endpointing_ms=200,
-            vad_events=True,
-        ),
-        tts = cartesia.TTS(
-            model='sonic-2',
-            encoding = "pcm_s16le",
-            sample_rate=16000,
+        llm=google.realtime.RealtimeModel(
+            model="gemini-2.5-flash-native-audio-preview-12-2025",
+            modalities = ["AUDIO"],
+            voice="Puck",
+            temperature=0.8,
+            instructions="You are a helpful assistant",
         ),
         vad=ctx.proc.userdata['vad'],
         turn_detection=EnglishModel(),
@@ -266,7 +258,7 @@ async def medmatch_agent(ctx: agents.JobContext):
         room=ctx.room,
         agent=agent_handler,
         room_options=room_io.RoomOptions(
-            audio_input=room_io.AudioInputOptions()
+            audio_input=room_io.AudioInputOptions(sample_rate=16000)
         )
     )
 

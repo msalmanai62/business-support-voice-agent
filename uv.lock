@@ -1350,6 +1350,7 @@ source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "botocore" },
+    { name = "google-genai" },
     { name = "livekit-agents", extra = ["google"] },
     { name = "livekit-api" },
     { name = "livekit-plugins-cartesia" },
@@ -1366,7 +1367,8 @@ dependencies = [
 requires-dist = [
     { name = "boto3" },
     { name = "botocore" },
-    { name = "livekit-agents", extras = ["google"] },
+    { name = "google-genai", specifier = ">=1.65.0" },
+    { name = "livekit-agents", extras = ["google"], specifier = "~=1.4" },
     { name = "livekit-api" },
     { name = "livekit-plugins-cartesia" },
     { name = "livekit-plugins-deepgram" },
