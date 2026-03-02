@@ -2,15 +2,13 @@
 MedMatch Voice Agent
 Core agent implementation using LiveKit Agents framework
 """
-
+import asyncio
 import hashlib
 import json
 import logging
-import time
 from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
-import os
 
 load_dotenv('.env')
 
@@ -25,6 +23,7 @@ from livekit.agents import (
     RunContext
 )
 from livekit.plugins import deepgram, cartesia, silero, google
+from livekit.plugins.turn_detector.english import EnglishModel
 
 from medmatch_voice_agent.models import (
     VoiceTrigger, 
@@ -34,8 +33,6 @@ from medmatch_voice_agent.models import (
 )
 from livekit.agents import get_job_context
 from medmatch_voice_agent.script_registry import get_script, is_script_allowed, GLOBAL_RULES
-from livekit.plugins.turn_detector.english import EnglishModel
-
 
 logger = logging.getLogger(__name__)
 
@@ -65,118 +62,92 @@ class MedMatchAgent(Agent):
         self.escalation_required = False
         
         # Track conversation for audit
-        self.conversation_transcript = []
+        self.conversation_transcript =[]
 
+        # System Instructions perfectly aligned with the PDF "Global Rules" and "Script Library"
         instructions = f"""
+        You are the MedMatch Voice Agent, an automated AI assistant calling on behalf of {self.context.org_name}.
+        You are speaking to a {self.voice_trigger.contact.entity_type} (Role: {self.context.office_role}).
 
-            {GLOBAL_RULES}
+        {GLOBAL_RULES}
 
-            SCRIPT: {self.script_def.name}
-            PURPOSE: {self.script_def.purpose}
+        - SCRIPT TO FOLLOW: {self.script_def.name}
+        - PURPOSE: {self.script_def.purpose}
 
-            OPENING: 
-            {self.script_def.format_opening(self.context)}
+        # OPENING (Read this exactly as written): 
+        {self.script_def.format_opening(self.context)}
 
-            MAIN QUESTIONS:
-            {json.dumps(self.script_def.questions, indent=2)}
+        # CONVERSATION FLOW AND DISPOSITIONS (Follow this exact tree to determine outcomes):
+        {json.dumps(self.script_def.format_questions(self.context), indent=2)}
 
-            VOICEMAIL MESSAGE:
-            {self.script_def.format_voicemail(self.context)}
+        # ALLOWED DISPOSITIONS FOR THIS SCRIPT:
+        {[d.value for d in self.script_def.allowed_dispositions]}
 
-            ALLOWED DISPOSITIONS:
-            {[d.value for d in self.script_def.allowed_dispositions]}
+        ESCALATION CRITERIA (Call the `escalate` tool if these occur):
+        {self.script_def.escalation_criteria}
 
-            ESCALATION CRITERIA:
-            {self.script_def.escalation_criteria}
-
-            CRITICAL INSTRUCTIONS:
-            1. Follow the script EXACTLY - no improvisation
-            2. Use only the allowed dispositions for this script
-            3. When you determine the disposition leave a confirmation message and Call set_disposition().
-            4. If conversation goes off-script, ask user if he want to talk to human agent, if yes, call escalate()
-            5. Keep responses brief, natural and professional
-            6. Never share or ask for PHI
+        # HOW TO END THE CALL (CRITICAL):
+        - When you determine the outcome, say good bye to user and call the `end_call(disposition)` tool using the EXACT disposition mapped in the CONVERSATION FLOW above. 
         """
         super().__init__(instructions=instructions)
 
-    @agents.function_tool(description="End the call with the determined disposition. Call this immediately when you have determined the correct disposition from the allowed list.")
-    async def set_disposition(
+    @agents.function_tool(description="Terminates the call with a structured disposition code. Use this to end the conversation AFTER confirming the final outcome with the user.")
+    async def end_call(
         self,
         disposition: str,
         ctx: RunContext,
         notes: Optional[str] = None,
     ):
-        """End the call with a specific disposition"""
+        """Set a specific disposition and hang up"""
         try:
-            # Validate disposition is allowed for this script
             disp_enum = Disposition(disposition)
             if disp_enum not in self.script_def.allowed_dispositions:
-                return f"Error: {disposition} not allowed for script {self.script_def.script_id}"
+                # If LLM guesses a wrong disposition, reject it so it tries again
+                return f"Error: {disposition} not allowed for script. Allowed: {[d.value for d in self.script_def.allowed_dispositions]}"
             
             self.disposition = disp_enum
-            logger.info(f"Call ending with disposition: {disposition}, notes: {notes}")
+            logger.info(f"Ending call with disposition: {disposition}, notes: {notes}")
 
             await ctx.wait_for_playout()
-            
-            # Hang up the call
+
+            await asyncio.sleep(1.0)
+  
             await hangup_call()
             
-            return f"Call ended with disposition: {disposition}"
+            return f"System: Disposition '{disposition}' recorded successfully."
             
         except ValueError:
             return f"Error: Invalid disposition {disposition}"
 
-    @agents.function_tool(description="Escalate the call to human review when PHI is requested, clinical questions asked, or conversation goes off-script")
+    @agents.function_tool(description="Flags the call for human review. Use when PHI is requested, clinical questions asked, or conversation goes off-script.")
     async def escalate(self, reason: str, ctx: RunContext):
-        """Escalate call to human review"""
+        """Escalate call to human review (No SIP transfer, just backend task generation)"""
         self.escalation_required = True
         self.disposition = Disposition.ESCALATION_REQUIRED
         
         logger.warning(f"Call escalated: {reason}")
 
-
-        # let the message play fully before transferring
+        # Instruct the agent to inform the user it is ending the call for human review
         await ctx.session.generate_reply(
-            instructions="Inform the user that you're transferring them to a different agent."
+            instructions="Inform the user politely that you will have a human team member review this and reach out, then say goodbye."
         )
 
+        # Wait for the escalation explanation to finish playing
         await ctx.wait_for_playout()
-        # End the call after escalation
         await hangup_call()
         
-        return f"Call escalated: {reason}"
+        return "Call escalated and ended"
 
-    @agents.function_tool(description="Record that the caller wants the secure link resent via a specific channel (fax, email, sms)")
-    async def resend_link(self, channel: str, ctx: RunContext):
-        """Record request to resend secure link"""
-        channel_mapping = {
-            "fax": [Disposition.REQUEST_FAX, Disposition.RESEND_FAX, Disposition.WORKBOARD_INTEREST_FAX],
-            "email": [Disposition.RESEND_EMAIL, Disposition.RESEND_ACTIVATION_EMAIL, Disposition.WORKBOARD_INTEREST_EMAIL],
-            "sms": [Disposition.RESEND_PATIENT_LINK_SMS],
-            "text": [Disposition.RESEND_PATIENT_LINK_SMS]
-        }
-        
-        channel_lower = channel.lower()
-        if channel_lower in channel_mapping:
-            possible_dispositions = channel_mapping[channel_lower]
-            # Find the disposition that's allowed for this script
-            for disp in possible_dispositions:
-                if disp in self.script_def.allowed_dispositions:
-                    self.disposition = disp
-                    await ctx.wait_for_playout()
-                    await hangup_call()
-                    return f"Recording request to resend link via {channel}"
-        
-        return f"Unable to process resend request for channel: {channel}"
-
-    @agents.function_tool(description="Call this tool if you detect a voicemail system, AFTER hearing the voicemail greeting")
-    async def detected_voicemail(self):
+    @agents.function_tool(description="Call this tool if you detect a voicemail system, AFTER hearing the voicemail greeting beep.")
+    async def detected_voicemail(self, ctx: RunContext):
         """Handle voicemail detection and leave message"""
         self.voicemail_left = True
         self.disposition = Disposition.VOICEMAIL_LEFT
         
-        # The LLM should leave the voicemail message using the template
-        return "Leave the voicemail message now using the provided template, then I will end the call."
+        # We return a strict instruction to the LLM to read the exact template, then end the call
+        voicemail_template = self.script_def.format_voicemail(self.context)
+        
+        return f"Please read the following voicemail message exactly as written: '{voicemail_template}'. Then immediately call the end_call tool with disposition 'VOICEMAIL_LEFT'."
         
     def generate_transcript_hash(self, transcript: str) -> str:
         """Generate SHA-256 hash of transcript for audit"""
@@ -205,52 +176,41 @@ class MedMatchAgent(Agent):
 # Create the agent server
 server = AgentServer()
 
-
 def prewarm(proc: JobProcess):
     """Prewarm models and connections for faster response times"""
-    # Preload VAD model with optimized settings for faster detection
     vad = silero.VAD.load(
         min_speech_duration = 0.05,
         min_silence_duration = 0.2,
-        )
+    )
     proc.userdata["vad"] = vad
     
 server.setup_fnc = prewarm
 
 @server.rtc_session(agent_name="medmatch-voice-agent")
 async def medmatch_agent(ctx: agents.JobContext):
-    """
-    Main entrypoint for the MedMatch voice agent
-    """
+    """Main entrypoint for the MedMatch voice agent"""
     logger.info("MedMatch Voice Agent starting...")
     
-    # Parse the voice trigger from job metadata
     try:
         voice_trigger = VoiceTrigger.from_json(ctx.job.metadata)
         logger.info(f"Processing voice trigger for script: {voice_trigger.script_id}")
     except Exception as e:
         logger.warning(f"Failed to parse voice trigger. It may be console mode")
         with open('example_voice_trigger.json', 'r') as f:
-            voice_trigger = json.load(f)
-            voice_trigger = VoiceTrigger.from_json(json.dumps(voice_trigger))
-        # return
+            voice_trigger_data = json.load(f)
+            voice_trigger = VoiceTrigger.from_json(json.dumps(voice_trigger_data))
     
-    # Validate script is allowed
     if not is_script_allowed(voice_trigger.script_id):
         logger.error(f"Script {voice_trigger.script_id} not in approved registry")
         return
     
-    # Create the agent
     agent_handler = MedMatchAgent(voice_trigger)
     
-    # If a phone number was provided, place an outbound call
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
     
     if phone_number and sip_trunk_id:
         logger.info(f"Placing outbound call to {phone_number} using trunk {sip_trunk_id}")
-        
-        # Create SIP participant for outbound call
         try:
             await ctx.api.sip.create_sip_participant(
                 api.CreateSIPParticipantRequest(
@@ -266,7 +226,6 @@ async def medmatch_agent(ctx: agents.JobContext):
         except api.TwirpError as e:
             logger.error(f"Failed to create SIP participant: {e.message}")
             agent_handler.disposition = Disposition.CALL_FAILED
-            # Generate outcome and return
             outcome = await agent_handler.generate_voice_outcome()
             logger.info(f"Voice outcome: {outcome.to_json()}")
             return
@@ -277,13 +236,13 @@ async def medmatch_agent(ctx: agents.JobContext):
 
     session = AgentSession(
         llm = google.LLM(
-            model="gemini-2.5-flash-lite",
+            model="gemini-3-flash-preview", # gemini-2.5-flash-lite
             thinking_config={
                 'include_thoughts': False,
-                'thinking_budget': 0
+                'thinking_budget': 0, 
+                'thinking_level': 'low',
             }
         ),
-
         stt = deepgram.STT(
             model="nova-3",
             language="multi",
@@ -293,20 +252,15 @@ async def medmatch_agent(ctx: agents.JobContext):
             endpointing_ms=200,
             vad_events=True,
         ),
-    
         tts = cartesia.TTS(
             model='sonic-2',
             encoding = "pcm_s16le",
-            # Additional speed optimizations
             sample_rate=16000,
-            speed=1.0,      
-            emotion=["Neutral"],    # Single emotion for faster processing
         ),
-        vad=ctx.proc.userdata['vad'],  # Use prewarmed VAD instance
+        vad=ctx.proc.userdata['vad'],
         turn_detection=EnglishModel(),
     )
 
-    # Start the session
     await session.start(
         room=ctx.room,
         agent=agent_handler,
@@ -315,18 +269,11 @@ async def medmatch_agent(ctx: agents.JobContext):
         )
     )
 
-    await ctx.connect()
-
-    # For outbound calls, wait for user to speak first
-    # For inbound calls, we would greet immediately
+    # Note: Agent will interact automatically. The tools dictate when and how the call ends.
     
-    # Session will handle the conversation automatically
-    # The agent will use function tools to end the call when appropriate
-    
-    # Generate final outcome
+    # Generate final outcome after call drops
     outcome = await agent_handler.generate_voice_outcome()
     logger.info(f"Voice outcome: {outcome.to_json()}")
-
 
 if __name__ == "__main__":
     agents.cli.run_app(server)

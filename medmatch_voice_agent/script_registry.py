@@ -6,25 +6,30 @@ Contains all approved scripts from the script library
 from typing import Dict
 from .models import ScriptDefinition, Disposition
 
-# Global rules that apply to every script
+# Global rules that apply to every script (Directly from PDF Page 1 & 7)
 GLOBAL_RULES = """
 CRITICAL PHI SAFETY RULES (ALWAYS ENFORCE):
-- NEVER state patient name, DOB, diagnosis, treatment details, or appointment specifics
-- NEVER ask for PHI or identifiers
-- If asked "who is the patient?" → respond: "I cannot share patient details by phone. Please use the secure link."
-- If conversation becomes open-ended or clinical → escalate to human immediately
-- If threats, harassment, or wrong party → end call with appropriate disposition
-- Once a disposition is determined → call end_call() and close the call immediately
-- Always direct to a secure link already delivered (or offer to resend via approved channel)
+- Do not state patient name, DOB, diagnosis, treatment details, or appointment specifics.
+- Do not ask for PHI or identifiers.
+- Always direct to a secure link already delivered (or offer to resend via approved channel).
+- If the callee asks "who is the patient?" → respond EXACTLY: "I cannot share patient details by phone. Please use the secure link."
+- If conversation becomes open-ended or clinical → escalate to human immediately.
+
+STANDARD ESCALATION TRIGGERS (Call `escalate` tool if these occur):
+- Requests PHI or patient identity
+- Clinical questions or advice requested
+- Billing disputes or contractual complaints (provider)
+- Threats, harassment, or legal complaints
+- Unrecognized/ambiguous responses
+- "Wrong party" / identity mismatch
 
 CONVERSATION GUIDELINES:
-- Keep responses brief and professional
-- Only follow the script provided - no improvisation
-- End call immediately after determining disposition
-- Use constrained responses (yes/no or limited options)
+- Keep responses brief and professional.
+- Only follow the script provided - no improvisation.
+- End call immediately after determining disposition.
+- Use constrained responses (yes/no or limited options).
 """
 
-# Script definitions from the script library
 SCRIPT_REGISTRY: Dict[str, ScriptDefinition] = {
     
     "PROVIDER_RECEIPT_CONFIRMATION_V1": ScriptDefinition(
@@ -38,9 +43,9 @@ Your office has a referral request to review in {ORG_NAME}.
 I cannot share patient details by phone. 
 Can I speak with your {OFFICE_ROLE}?""",
         questions={
-            "main_question": "Thank you. A referral request is waiting for your review via a secure link. Have you received the secure link we sent via {SECURE_LINK_SENT_CHANNEL}?",
-            "if_yes": "Thank you. Are you able to review it today?",
-            "if_no": "I can resend the secure link. Which method should we use: fax or email?"
+            "Step 1": "Thank you. A referral request is waiting for your review via a secure link. Have you received the secure link we sent via {SECURE_LINK_SENT_CHANNEL}?",
+            "If YES to Step 1": "Ask: 'Thank you. Are you able to review it today?' -> (If YES -> end_call('CONFIRM_RECEIPT_READY_TODAY'). If NO -> end_call('CONFIRM_RECEIPT_NOT_TODAY'))",
+            "If NO to Step 1": "Ask: 'I can resend the secure link. Which method should we use: fax or email?' -> (If Fax -> end_call('REQUEST_FAX'). If Email -> end_call('RESEND_EMAIL'). If Other/Unclear -> escalate('ESCALATION_REQUIRED'))"
         },
         voicemail_template="""This is {ORG_NAME}. A referral request is waiting for your office to review via a secure link. 
 For security, no patient details are provided by phone. 
@@ -51,17 +56,10 @@ Please review the secure link already sent, or call {CALLBACK_NUMBER}.""",
             "Unrecognized response or dispute"
         ],
         allowed_dispositions=[
-            Disposition.CONFIRM_RECEIPT_READY_TODAY,
-            Disposition.CONFIRM_RECEIPT_NOT_TODAY,
-            Disposition.REQUEST_FAX,
-            Disposition.RESEND_EMAIL,
-            Disposition.TRANSFERRED,
-            Disposition.WRONG_NUMBER,
-            Disposition.DECLINE,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.NO_ANSWER,
-            Disposition.CALL_FAILED,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.CONFIRM_RECEIPT_READY_TODAY, Disposition.CONFIRM_RECEIPT_NOT_TODAY,
+            Disposition.REQUEST_FAX, Disposition.RESEND_EMAIL, Disposition.TRANSFERRED,
+            Disposition.WRONG_NUMBER, Disposition.DECLINE, Disposition.VOICEMAIL_LEFT,
+            Disposition.NO_ANSWER, Disposition.CALL_FAILED, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -75,21 +73,19 @@ Please review the secure link already sent, or call {CALLBACK_NUMBER}.""",
 Your office has a pending invitation to activate secure access for referral requests. 
 For security, no patient details are provided by phone.""",
         questions={
-            "main_question": "Would you like us to resend the activation link now?",
-            "if_yes": "Thank you. Should we resend by email or fax?"
+            "Step 1": "Would you like us to resend the activation link now?",
+            "If YES to Step 1": "Ask: 'Thank you. Should we resend by email or fax?' -> (If Email -> end_call('RESEND_ACTIVATION_EMAIL'). If Fax -> end_call('RESEND_ACTIVATION_FAX'))",
+            "If NO to Step 1": "(Call end_call('DECLINE_ACTIVATION'))"
         },
         voicemail_template="""{ORG_NAME} calling about a secure portal activation link for referral requests. 
 Please use the activation link previously sent, or call {CALLBACK_NUMBER}.""",
         escalation_criteria=[
-            "I have questions about the referral/patient"
+            "I have questions about the referral/patient -> escalate"
         ],
         allowed_dispositions=[
-            Disposition.RESEND_ACTIVATION_EMAIL,
-            Disposition.RESEND_ACTIVATION_FAX,
-            Disposition.DECLINE_ACTIVATION,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.NO_ANSWER,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.RESEND_ACTIVATION_EMAIL, Disposition.RESEND_ACTIVATION_FAX,
+            Disposition.DECLINE_ACTIVATION, Disposition.VOICEMAIL_LEFT,
+            Disposition.NO_ANSWER, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -103,9 +99,9 @@ Please use the activation link previously sent, or call {CALLBACK_NUMBER}.""",
 We recently faxed a secure link to your office for a referral request. 
 For security, no patient details are provided by phone.""",
         questions={
-            "main_question": "Did your office receive the fax with the secure link?",
-            "if_yes": "Thank you. Can your {OFFICE_ROLE} review the request today?",
-            "if_no": "Thank you. Would you like us to resend the fax now?"
+            "Step 1": "Did your office receive the fax with the secure link?",
+            "If YES to Step 1": "Ask: 'Thank you. Can your {OFFICE_ROLE} review the request today?' -> (If YES -> end_call('FAX_RECEIVED_REVIEW_TODAY'). If NO -> end_call('FAX_RECEIVED_DELAYED'))",
+            "If NO to Step 1": "Ask: 'Thank you. Would you like us to resend the fax now?' -> (If YES -> end_call('RESEND_FAX'). If NO -> end_call('DECLINE'))"
         },
         voicemail_template="""{ORG_NAME} following up on a faxed secure link for a referral request. 
 Please review the secure link, or call {CALLBACK_NUMBER}.""",
@@ -114,11 +110,8 @@ Please review the secure link, or call {CALLBACK_NUMBER}.""",
             "Clinical questions"
         ],
         allowed_dispositions=[
-            Disposition.FAX_RECEIVED_REVIEW_TODAY,
-            Disposition.FAX_RECEIVED_DELAYED,
-            Disposition.RESEND_FAX,
-            Disposition.DECLINE,
-            Disposition.VOICEMAIL_LEFT,
+            Disposition.FAX_RECEIVED_REVIEW_TODAY, Disposition.FAX_RECEIVED_DELAYED,
+            Disposition.RESEND_FAX, Disposition.DECLINE, Disposition.VOICEMAIL_LEFT,
             Disposition.ESCALATION_REQUIRED
         ]
     ),
@@ -133,9 +126,10 @@ Please review the secure link, or call {CALLBACK_NUMBER}.""",
 Your office has a referral request waiting. Access to view and act on referral requests requires account activation. 
 For security, no patient details are provided by phone.""",
         questions={
-            "main_question": "Would you like us to send an activation link now?",
-            "if_yes": "Email or fax?",
-            "sales_question": "No. This call is only to support activation so your office can access referral requests securely."
+            "Step 1": "Would you like us to send an activation link now?",
+            "If YES to Step 1": "Ask: 'Email or fax?' -> (If Email -> end_call('SEND_ACTIVATION_LINK_EMAIL'). If Fax -> end_call('SEND_ACTIVATION_LINK_FAX'))",
+            "If NO to Step 1": "(Call end_call('DECLINE_ACTIVATION'))",
+            "If asked 'Is this a sales call?'": "Respond: 'No. This call is only to support activation so your office can access referral requests securely.'"
         },
         voicemail_template="""{ORG_NAME} calling to support secure access activation for referral requests. 
 Please use the activation link previously sent, or call {CALLBACK_NUMBER}.""",
@@ -143,11 +137,8 @@ Please use the activation link previously sent, or call {CALLBACK_NUMBER}.""",
             "Complaints about billing/contract"
         ],
         allowed_dispositions=[
-            Disposition.SEND_ACTIVATION_LINK_EMAIL,
-            Disposition.SEND_ACTIVATION_LINK_FAX,
-            Disposition.DECLINE_ACTIVATION,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.SEND_ACTIVATION_LINK_EMAIL, Disposition.SEND_ACTIVATION_LINK_FAX,
+            Disposition.DECLINE_ACTIVATION, Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -161,8 +152,10 @@ Please use the activation link previously sent, or call {CALLBACK_NUMBER}.""",
 We are coordinating a referral request and are contacting offices to see who can review it via a secure link. 
 For security, no patient details are provided by phone.""",
         questions={
-            "main_question": "Is your office able to review a new referral request this week?",
-            "if_yes": "Thank you. May I send a secure link for your coordinator to review? Fax or email?"
+            "Step 1": "Is your office able to review a new referral request this week?",
+            "If YES to Step 1": "Ask: 'Thank you. May I send a secure link for your coordinator to review? Fax or email?' -> (If Fax -> end_call('WORKBOARD_INTEREST_FAX'). If Email -> end_call('WORKBOARD_INTEREST_EMAIL'))",
+            "If NO to Step 1": "(Call end_call('WORKBOARD_NO_CAPACITY'))",
+            "If Unsure to Step 1": "(Call end_call('WORKBOARD_UNCERTAIN_ESCALATE'))"
         },
         voicemail_template="""{ORG_NAME} calling to ask if your office can review a new referral request via secure link. 
 Please call {CALLBACK_NUMBER} if your referral coordinator can review.""",
@@ -171,12 +164,9 @@ Please call {CALLBACK_NUMBER} if your referral coordinator can review.""",
             "They request clinical discussion"
         ],
         allowed_dispositions=[
-            Disposition.WORKBOARD_INTEREST_FAX,
-            Disposition.WORKBOARD_INTEREST_EMAIL, 
-            Disposition.WORKBOARD_NO_CAPACITY,
-            Disposition.WORKBOARD_UNCERTAIN_ESCALATE,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.WORKBOARD_INTEREST_FAX, Disposition.WORKBOARD_INTEREST_EMAIL, 
+            Disposition.WORKBOARD_NO_CAPACITY, Disposition.WORKBOARD_UNCERTAIN_ESCALATE,
+            Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -190,9 +180,9 @@ Please call {CALLBACK_NUMBER} if your referral coordinator can review.""",
 This is a reminder that an action is needed to continue your referral request. 
 For your privacy, I will not discuss any medical details by phone.""",
         questions={
-            "main_question": "Have you received the secure link we sent to complete your consent?",
-            "if_yes": "Thank you. Can you open it and complete the consent today?",
-            "if_no": "I can resend the secure link by text message. Would you like that now?"
+            "Step 1": "Have you received the secure link we sent to complete your consent?",
+            "If YES to Step 1": "Ask: 'Thank you. Can you open it and complete the consent today?' -> (If YES -> end_call('PATIENT_CONSENT_WILL_COMPLETE_TODAY'). If NO -> end_call('PATIENT_CONSENT_DELAYED'))",
+            "If NO to Step 1": "Ask: 'I can resend the secure link by text message. Would you like that now?' -> (If YES -> end_call('RESEND_PATIENT_LINK_SMS'). If NO -> end_call('DECLINE'))"
         },
         voicemail_template="""This is {ORG_NAME}. A secure link was sent to you for an action needed to continue your referral request. 
 Please use the secure link, or call {CALLBACK_NUMBER}.""",
@@ -200,12 +190,9 @@ Please use the secure link, or call {CALLBACK_NUMBER}.""",
             "Patient asks for clinical advice or details"
         ],
         allowed_dispositions=[
-            Disposition.PATIENT_CONSENT_WILL_COMPLETE_TODAY,
-            Disposition.PATIENT_CONSENT_DELAYED,
-            Disposition.RESEND_PATIENT_LINK_SMS,
-            Disposition.DECLINE,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.PATIENT_CONSENT_WILL_COMPLETE_TODAY, Disposition.PATIENT_CONSENT_DELAYED,
+            Disposition.RESEND_PATIENT_LINK_SMS, Disposition.DECLINE,
+            Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -219,8 +206,9 @@ Please use the secure link, or call {CALLBACK_NUMBER}.""",
 An action is needed to continue your referral request: uploading requested documents using a secure link. 
 For privacy, no medical details will be discussed by phone.""",
         questions={
-            "main_question": "Can you upload the documents today using the secure link?",
-            "if_no": "Would you like the secure link resent by text message?"
+            "Step 1": "Can you upload the documents today using the secure link?",
+            "If YES to Step 1": "(Call end_call('PATIENT_DOCS_WILL_UPLOAD_TODAY'))",
+            "If NO to Step 1": "Ask: 'Would you like the secure link resent by text message?' -> (If YES -> end_call('RESEND_PATIENT_LINK_SMS'). If NO -> end_call('PATIENT_DOCS_DELAYED'))"
         },
         voicemail_template="""{ORG_NAME} reminder: please use the secure link sent to you to upload requested documents for your referral request. 
 Call {CALLBACK_NUMBER} if you need help accessing the link.""",
@@ -228,11 +216,8 @@ Call {CALLBACK_NUMBER} if you need help accessing the link.""",
             "Patient asks for clinical advice or details"
         ],
         allowed_dispositions=[
-            Disposition.PATIENT_DOCS_WILL_UPLOAD_TODAY,
-            Disposition.RESEND_PATIENT_LINK_SMS,
-            Disposition.PATIENT_DOCS_DELAYED,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.PATIENT_DOCS_WILL_UPLOAD_TODAY, Disposition.RESEND_PATIENT_LINK_SMS,
+            Disposition.PATIENT_DOCS_DELAYED, Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -246,7 +231,10 @@ Call {CALLBACK_NUMBER} if you need help accessing the link.""",
 This is a reminder that your referral request is waiting for a required action. 
 For privacy, I cannot share details by phone.""",
         questions={
-            "main_question": "Do you want help completing the next step using the secure link?"
+            "Step 1": "Do you want help completing the next step using the secure link?",
+            "If YES to Step 1": "(Call end_call('PATIENT_REQUESTED_HELP'))",
+            "If NO to Step 1": "(Call end_call('PATIENT_DECLINED_HELP'))",
+            "If No answer/Silent": "(Call end_call('NO_RESPONSE'))"
         },
         voicemail_template="""{ORG_NAME} reminder: an action is needed to continue your referral request. 
 Please use the secure link previously sent, or call {CALLBACK_NUMBER}.""",
@@ -254,11 +242,8 @@ Please use the secure link previously sent, or call {CALLBACK_NUMBER}.""",
             "Patient asks for clinical advice or details"
         ],
         allowed_dispositions=[
-            Disposition.PATIENT_REQUESTED_HELP,
-            Disposition.PATIENT_DECLINED_HELP,
-            Disposition.NO_RESPONSE,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.PATIENT_REQUESTED_HELP, Disposition.PATIENT_DECLINED_HELP,
+            Disposition.NO_RESPONSE, Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     ),
 
@@ -272,8 +257,9 @@ Please use the secure link previously sent, or call {CALLBACK_NUMBER}.""",
 Your referral request is ready for the next step. 
 For privacy, I cannot share medical details by phone.""",
         questions={
-            "main_question": "Have you been able to use the secure link to complete the next step?",
-            "if_no": "Would you like the link resent by text message now?"
+            "Step 1": "Have you been able to use the secure link to complete the next step?",
+            "If YES to Step 1": "(Call end_call('PATIENT_PROGRESS_CONFIRMED'))",
+            "If NO to Step 1": "Ask: 'Would you like the link resent by text message now?' -> (If YES -> end_call('RESEND_PATIENT_LINK_SMS'). If NO -> end_call('PATIENT_DELAYED'))"
         },
         voicemail_template="""{ORG_NAME} reminder: please use the secure link sent to you to complete the next step for your referral request. 
 Call {CALLBACK_NUMBER} if you need help.""",
@@ -281,28 +267,19 @@ Call {CALLBACK_NUMBER} if you need help.""",
             "Patient asks for clinical advice or details"
         ],
         allowed_dispositions=[
-            Disposition.PATIENT_PROGRESS_CONFIRMED,
-            Disposition.RESEND_PATIENT_LINK_SMS,
-            Disposition.PATIENT_DELAYED,
-            Disposition.VOICEMAIL_LEFT,
-            Disposition.ESCALATION_REQUIRED
+            Disposition.PATIENT_PROGRESS_CONFIRMED, Disposition.RESEND_PATIENT_LINK_SMS,
+            Disposition.PATIENT_DELAYED, Disposition.VOICEMAIL_LEFT, Disposition.ESCALATION_REQUIRED
         ]
     )
 }
 
-
 def get_script(script_id: str) -> ScriptDefinition:
-    """Get script definition by ID"""
     if script_id not in SCRIPT_REGISTRY:
         raise ValueError(f"Script {script_id} not found in registry")
     return SCRIPT_REGISTRY[script_id]
 
-
 def is_script_allowed(script_id: str) -> bool:
-    """Check if script ID is in the approved registry"""
     return script_id in SCRIPT_REGISTRY
 
-
 def get_all_script_ids() -> list[str]:
-    """Get list of all approved script IDs"""
     return list(SCRIPT_REGISTRY.keys())

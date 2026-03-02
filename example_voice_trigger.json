@@ -9,7 +9,7 @@
             "call_window": "09:00-17:00",
             "timezone": "America/New_York"
         },
-        "script_id": "PROVIDER_PORTAL_INVITE_REMINDER_V1",
+        "script_id": "PROVIDER_RECEIPT_CONFIRMATION_V1",
         "context": {
             "org_name": "MedMatch",
             "callback_number": "+18005550000",

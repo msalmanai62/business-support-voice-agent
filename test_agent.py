@@ -4,6 +4,7 @@
 import json
 import asyncio
 import os
+import datetime
 from livekit import api
 
 # Load environment
@@ -32,10 +33,10 @@ async def test_agent_dispatch():
             "call_window": "09:00-17:00",
             "timezone": "America/New_York"
         },
-        "script_id": "PROVIDER_PORTAL_INVITE_REMINDER_V1",
+        "script_id": "PROVIDER_RECEIPT_CONFIRMATION_V1",
         "context": {
             "org_name": "MedMatch",
-            "callback_number": "+18005550000",
+            "callback_number": "+923207822110",
             "secure_link_sent_channel": "fax",
             "office_role": "referral coordinator"
         },
@@ -49,12 +50,12 @@ async def test_agent_dispatch():
     }
     
     # Create room name
-    room_name = f"test-call-{voice_trigger['correlation_id']}"
+    room_name = f"test-call-{datetime.datetime.now().isoformat()}"
     
     try:
         # Dispatch agent
         dispatch_request = api.CreateAgentDispatchRequest(
-            agent_name="medmatch-voice-agent",
+            agent_name="medmatch-voice-agent2",
             room=room_name,
             metadata=json.dumps(voice_trigger)
         )

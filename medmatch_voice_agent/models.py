@@ -210,3 +210,19 @@ class ScriptDefinition:
             OFFICE_ROLE=context.office_role or "coordinator",
             REFERRER_ORG=context.referrer_org or ""
         )
+
+    def format_questions(self, context: Context) -> Dict[str, str]:
+        """Format the conversation tree with context variables"""
+        formatted_q = {}
+        for k, v in self.questions.items():
+            if isinstance(v, str):
+                formatted_q[k] = v.format(
+                    ORG_NAME=context.org_name,
+                    CALLBACK_NUMBER=context.callback_number,
+                    SECURE_LINK_SENT_CHANNEL=context.secure_link_sent_channel or "secure link",
+                    OFFICE_ROLE=context.office_role or "coordinator",
+                    REFERRER_ORG=context.referrer_org or ""
+                )
+            else:
+                formatted_q[k] = v
+        return formatted_q
