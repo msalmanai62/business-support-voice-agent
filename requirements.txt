@@ -4,8 +4,10 @@ livekit-agents
 livekit-api
 livekit-plugins-deepgram
 livekit-plugins-openai
+livekit-plugins-google
 livekit-plugins-cartesia
 livekit-plugins-silero
+livekit-plugins-turn_detector
 
 # AWS dependencies for Lambda
 boto3

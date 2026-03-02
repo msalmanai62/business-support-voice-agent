@@ -19,6 +19,8 @@ dependencies = [
     "python-dotenv",
     "pydantic",
     "requests",
+    "livekit-plugins-turn-detector>=1.4.3",
+    "livekit-plugins-google>=1.4.3",
 ]
 
 [build-system]

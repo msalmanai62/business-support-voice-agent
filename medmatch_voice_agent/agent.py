@@ -3,36 +3,36 @@ MedMatch Voice Agent
 Core agent implementation using LiveKit Agents framework
 """
 
-import asyncio
 import hashlib
 import json
 import logging
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional
 from dotenv import load_dotenv
+import os
 
 load_dotenv('.env')
 
 from livekit import api
-from livekit import agents, rtc
+from livekit import agents
 from livekit.agents import (
     AgentServer,
     AgentSession,
     Agent,
     room_io,
-    cli,
-    llm,
+    JobProcess,
 )
-from livekit.plugins import deepgram, openai, cartesia, silero
+from livekit.plugins import deepgram, cartesia, silero
 
 from medmatch_voice_agent.models import (
     VoiceTrigger, 
     VoiceOutcome, 
     AuditInfo, 
     Disposition,
-    Context
 )
 from medmatch_voice_agent.script_registry import get_script, is_script_allowed, GLOBAL_RULES
+from livekit.plugins.turn_detector.english import EnglishModel
+
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +244,12 @@ CRITICAL INSTRUCTIONS:
 # Create the agent server
 server = AgentServer()
 
+
+def prewarm(proc: JobProcess):
+    proc.userdata["vad"] = silero.VAD.load()
+
+server.setup_fnc = prewarm
+
 @server.rtc_session(agent_name="medmatch-voice-agent")
 async def medmatch_agent(ctx: agents.JobContext):
     """
@@ -256,8 +262,11 @@ async def medmatch_agent(ctx: agents.JobContext):
         voice_trigger = VoiceTrigger.from_json(ctx.job.metadata)
         logger.info(f"Processing voice trigger for script: {voice_trigger.script_id}")
     except Exception as e:
-        logger.error(f"Failed to parse voice trigger: {e}")
-        return
+        logger.warning(f"Failed to parse voice trigger. It may be console mode")
+        with open('example.json', 'r') as f:
+            voice_trigger = json.load(f)
+            voice_trigger = VoiceTrigger.from_json(json.dumps(voice_trigger))
+        # return
     
     # Validate script is allowed
     if not is_script_allowed(voice_trigger.script_id):
@@ -301,10 +310,11 @@ async def medmatch_agent(ctx: agents.JobContext):
 
     # Create agent session with STT-LLM-TTS pipeline
     session = AgentSession(
-        stt="deepgram/nova-3:multi",
-        llm="openai/gpt-4o-mini", 
-        tts="cartesia/sonic-3:9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",
-        vad=silero.VAD.load(),
+        stt=deepgram.STT(model="nova-3", language="multi"),
+        llm="google/gemini-2.5-flash-lite",
+        tts=cartesia.TTS(model='sonic-2'),
+        vad=ctx.proc.userdata['vad'],
+        turn_detection=EnglishModel(),
     )
 
     # Start the session
