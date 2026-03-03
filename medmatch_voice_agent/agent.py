@@ -24,6 +24,8 @@ from livekit.agents import (
 )
 from livekit.plugins import deepgram, cartesia, silero, google
 from livekit.plugins.turn_detector.english import EnglishModel
+from livekit.agents.beta.tools import EndCallTool
+
 
 from medmatch_voice_agent.models import (
     VoiceTrigger, 
@@ -64,6 +66,12 @@ class MedMatchAgent(Agent):
         # Track conversation for audit
         self.conversation_transcript =[]
 
+        end_call_tool = EndCallTool(
+            extra_description="Ends the call with a structured disposition code after the communication is finished. Use this to end the conversation AFTER confirming the final outcome with the user.",
+            delete_room=True,
+            end_instructions="Thank the user for their time and wish them a good day.",
+        )
+
         # System Instructions perfectly aligned with the PDF "Global Rules" and "Script Library"
         instructions = f"""
         You are the MedMatch Voice Agent, an automated AI assistant calling on behalf of {self.context.org_name}.
@@ -86,10 +94,14 @@ class MedMatchAgent(Agent):
         ESCALATION CRITERIA (Call the `escalate` tool if these occur):
         {self.script_def.escalation_criteria}
 
+        # How to escalate the call:
+        - When you detect escalation, inform user that i am escalating the call for human review, and say goodbye. Do not end the call silently.
+
         # HOW TO END THE CALL (CRITICAL):
-        - When you determine the outcome, say good bye to user and call the `end_call(disposition)` tool using the EXACT disposition mapped in the CONVERSATION FLOW above. 
+        - When you determine the outcome, set the disposition using the set_disposition(disposition) tool, say good bye to user and end the call.
+        - Always use the set_disposition(disposition) tool to set the proper disposition before ending the call.
         """
-        super().__init__(instructions=instructions)
+        super().__init__(instructions=instructions, tools = end_call_tool.tools)
 
     async def on_enter(self) -> None:
         """Called when the agent is first activated."""
@@ -99,14 +111,13 @@ class MedMatchAgent(Agent):
         await self.session.generate_reply(instructions=greeting_instructions)
 
 
-    @agents.function_tool(description="Terminates the call with a structured disposition code. Use this to end the conversation AFTER confirming the final outcome with the user.")
-    async def end_call(
+    @agents.function_tool(description="Use this tool before ending the call to set the disposition after the conversation")
+    async def set_disposition(
         self,
         disposition: str,
-        ctx: RunContext,
         notes: Optional[str] = None,
     ):
-        """Set a specific disposition and hang up"""
+        """Set a specific disposition"""
         try:
             disp_enum = Disposition(disposition)
             if disp_enum not in self.script_def.allowed_dispositions:
@@ -114,15 +125,9 @@ class MedMatchAgent(Agent):
                 return f"Error: {disposition} not allowed for script. Allowed: {[d.value for d in self.script_def.allowed_dispositions]}"
             
             self.disposition = disp_enum
-            logger.info(f"Ending call with disposition: {disposition}, notes: {notes}")
-
-            await ctx.wait_for_playout()
-
-            await asyncio.sleep(1.0)
-  
-            await hangup_call()
+            logger.info(f"Setting disposition: {disposition}, notes: {notes}")
             
-            return f"System: Disposition '{disposition}' recorded successfully."
+            return f"System: Disposition '{disposition}' recorded successfully. You can end call now."
             
         except ValueError:
             return f"Error: Invalid disposition {disposition}"
@@ -133,18 +138,14 @@ class MedMatchAgent(Agent):
         self.escalation_required = True
         self.disposition = Disposition.ESCALATION_REQUIRED
         
-        logger.warning(f"Call escalated: {reason}")
+        logger.warning(f"Call escalated: {reason}. Disposition: {self.disposition}")
 
         # Instruct the agent to inform the user it is ending the call for human review
         await ctx.session.generate_reply(
             instructions="Inform the user politely that you will have a human team member review this and reach out, then say goodbye."
         )
-
-        # Wait for the escalation explanation to finish playing
-        await ctx.wait_for_playout()
-        await hangup_call()
         
-        return "Call escalated and ended"
+        return f"Call escalated with disposition {self.disposition}. Now end the call using end call tool"
 
     @agents.function_tool(description="Call this tool if you detect a voicemail system, AFTER hearing the voicemail greeting beep.")
     async def detected_voicemail(self, ctx: RunContext):
@@ -155,7 +156,7 @@ class MedMatchAgent(Agent):
         # We return a strict instruction to the LLM to read the exact template, then end the call
         voicemail_template = self.script_def.format_voicemail(self.context)
         
-        return f"Please read the following voicemail message exactly as written: '{voicemail_template}'. Then immediately call the end_call tool with disposition 'VOICEMAIL_LEFT'."
+        return f"Please read the following voicemail message exactly as written: '{voicemail_template}'. Then immediately call the end call tool with disposition 'VOICEMAIL_LEFT'."
         
     def generate_transcript_hash(self, transcript: str) -> str:
         """Generate SHA-256 hash of transcript for audit"""
@@ -213,6 +214,8 @@ async def medmatch_agent(ctx: agents.JobContext):
         return
     
     agent_handler = MedMatchAgent(voice_trigger)
+
+    print(agent_handler.tools)
     
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
