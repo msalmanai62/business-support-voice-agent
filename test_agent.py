@@ -55,7 +55,7 @@ async def test_agent_dispatch():
     try:
         # Dispatch agent
         dispatch_request = api.CreateAgentDispatchRequest(
-            agent_name="medmatch-voice-agent2",
+            agent_name="medmatch-voice-agent",
             room=room_name,
             metadata=json.dumps(voice_trigger)
         )

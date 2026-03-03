@@ -22,9 +22,11 @@ from livekit.agents import (
     JobProcess,
     RunContext
 )
-from livekit.plugins import deepgram, cartesia, silero, google
+from livekit.plugins import deepgram, cartesia, silero, google, openai
 from livekit.plugins.turn_detector.english import EnglishModel
 from livekit.agents.beta.tools import EndCallTool
+from openai.types.beta.realtime.session import TurnDetection
+
 
 
 from medmatch_voice_agent.models import (
@@ -185,16 +187,6 @@ class MedMatchAgent(Agent):
 # Create the agent server
 server = AgentServer()
 
-def prewarm(proc: JobProcess):
-    """Prewarm models and connections for faster response times"""
-    vad = silero.VAD.load(
-        min_speech_duration = 0.05,
-        min_silence_duration = 0.2,
-    )
-    proc.userdata["vad"] = vad
-    
-server.setup_fnc = prewarm
-
 @server.rtc_session(agent_name="medmatch-voice-agent")
 async def medmatch_agent(ctx: agents.JobContext):
     """Main entrypoint for the MedMatch voice agent"""
@@ -215,8 +207,6 @@ async def medmatch_agent(ctx: agents.JobContext):
     
     agent_handler = MedMatchAgent(voice_trigger)
 
-    print(agent_handler.tools)
-    
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
     
@@ -246,15 +236,21 @@ async def medmatch_agent(ctx: agents.JobContext):
         logger.info("No phone number provided - agent will handle inbound calls only")
 
     session = AgentSession(
-        llm=google.realtime.RealtimeModel(
-            model="gemini-2.5-flash-native-audio-preview-12-2025",
-            modalities = ["AUDIO"],
-            voice="Puck",
+        llm=openai.realtime.RealtimeModel(
+            model='gpt-realtime',
+            modalities = ["audio"],
+            voice="marin",
             temperature=0.8,
-            instructions="You are a helpful assistant",
+            turn_detection=TurnDetection(
+                type="semantic_vad",
+                eagerness="medium",
+                threshold=0.5,
+                prefix_padding_ms=300,
+                silence_duration_ms=500,
+                create_response=True,
+                interrupt_response=True,
+        )
         ),
-        vad=ctx.proc.userdata['vad'],
-        turn_detection=EnglishModel(),
     )
 
     await session.start(
