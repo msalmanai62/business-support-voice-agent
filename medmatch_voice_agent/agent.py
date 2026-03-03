@@ -109,7 +109,7 @@ class MedMatchAgent(Agent):
         """Called when the agent is first activated."""
         logger.info("MedMatch activated")
 
-        greeting_instructions = "Greet the user!"
+        greeting_instructions = "Greet the user in english language!"
         await self.session.generate_reply(instructions=greeting_instructions)
 
 
@@ -239,7 +239,7 @@ async def medmatch_agent(ctx: agents.JobContext):
         llm=openai.realtime.RealtimeModel(
             model='gpt-realtime',
             modalities = ["audio"],
-            voice="marin",
+            voice="alloy",
             temperature=0.8,
             turn_detection=TurnDetection(
                 type="semantic_vad",
