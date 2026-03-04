@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv('.env')
 
 from livekit import api
+from livekit.protocol.sip import SIPMediaEncryption
 from livekit import agents
 from livekit.agents import (
     AgentServer,
@@ -220,6 +221,7 @@ async def medmatch_agent(ctx: agents.JobContext):
                     sip_call_to=phone_number,
                     participant_identity=phone_number,
                     wait_until_answered=True,
+                    media_encryption=SIPMediaEncryption.SIP_MEDIA_ENCRYPT_ALLOW,
                 )
             )
             agent_handler.connected = True
@@ -260,6 +262,7 @@ async def medmatch_agent(ctx: agents.JobContext):
             audio_input=room_io.AudioInputOptions(sample_rate=16000)
         )
     )
+    await ctx.connect()
 
     # Note: Agent will interact automatically. The tools dictate when and how the call ends.
     
