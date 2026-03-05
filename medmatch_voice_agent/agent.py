@@ -101,7 +101,7 @@ class MedMatchAgent(Agent):
         - When you detect escalation, inform user that i am escalating the call for human review, and say goodbye. Do not end the call silently.
 
         # HOW TO END THE CALL (CRITICAL):
-        - When you determine the outcome, set the disposition using the set_disposition(disposition) tool, say good bye to user and end the call.
+        - When you determine the outcome, set the disposition using the set_disposition(disposition) tool, say good bye to user and end the call. End the call immediately after saying goodbye and do not wait for user response to say any goodbye.
         - Always use the set_disposition(disposition) tool to set the proper disposition before ending the call.
         """
         super().__init__(instructions=instructions, tools = end_call_tool.tools)
@@ -110,7 +110,7 @@ class MedMatchAgent(Agent):
         """Called when the agent is first activated."""
         logger.info("MedMatch activated")
 
-        greeting_instructions = "Greet the user in english language!"
+        greeting_instructions = "Greet the user in english language by saying 'Hello from MedMatch!'"
         await self.session.generate_reply(instructions=greeting_instructions)
 
 
