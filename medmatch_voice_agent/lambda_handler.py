@@ -9,16 +9,15 @@ import logging
 import os
 import random
 import string
-import requests
-from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Optional
+from datetime import datetime, timedelta
+from typing import Dict, Any
 import pytz
 
 import boto3
 
 from livekit import api
 
-from .models import VoiceTrigger, VoiceOutcome, AuditInfo, Disposition
+from .models import VoiceTrigger, Disposition
 from .script_registry import is_script_allowed
 from .db_operations import VoiceAgentDB
 
@@ -29,7 +28,6 @@ logger.setLevel(logging.INFO)
 # AWS clients
 ssm_client = boto3.client('ssm')
 secrets_client = boto3.client('secretsmanager')
-sqs_client = boto3.client('sqs')
 
 # LiveKit configuration
 LIVEKIT_URL = os.environ.get('LIVEKIT_URL', '')
@@ -188,145 +186,6 @@ def dispatch_agent_job(trigger: VoiceTrigger, room_name: str) -> str:
         logger.error(f"Failed to dispatch agent: {e}")
         raise
 
-def send_voice_outcome(outcome: VoiceOutcome, webhook_url: Optional[str] = None) -> bool:
-    """
-    Send voice outcome to Mladen's webhook with retries
-    Returns True if successful, False otherwise
-    """
-    if not webhook_url:
-        try:
-            webhook_url = get_parameter('/medmatch/voice-agent/webhook-url')
-        except Exception as e:
-            logger.error(f"Failed to get webhook URL from SSM: {e}")
-            return False
-    
-    if not webhook_url:
-        logger.warning("No webhook URL configured, skipping voice outcome delivery")
-        return True
-    
-    try:
-        payload = outcome.to_json()
-        headers = {
-            'Content-Type': 'application/json',
-            'User-Agent': f'MedMatch-Voice-Agent/{ENVIRONMENT}',
-            'X-Correlation-ID': outcome.correlation_id
-        }
-        
-        # Retry logic: 3 attempts with exponential backoff
-        max_retries = 3
-        # for attempt in range(max_retries):
-        #     try:
-        #         logger.info(f"Sending voice outcome to webhook (attempt {attempt + 1}/{max_retries})")
-                
-        #         response = requests.post(
-        #             webhook_url,
-        #             data=payload,
-        #             headers=headers,
-        #             timeout=30
-        #         )
-                
-        #         if response.status_code == 200:
-        #             logger.info(f"Voice outcome delivered successfully: {outcome.correlation_id}")
-        #             return True
-        #         else:
-        #             logger.warning(f"Webhook returned {response.status_code}: {response.text}")
-                    
-        #     except requests.exceptions.Timeout:
-        #         logger.warning(f"Webhook timeout on attempt {attempt + 1}")
-        #     except requests.exceptions.RequestException as e:
-        #         logger.warning(f"Webhook request failed on attempt {attempt + 1}: {e}")
-            
-        #     if attempt < max_retries - 1:
-        #         wait_time = 2 ** attempt  # Exponential backoff: 1, 2, 4 seconds
-        #         logger.info(f"Retrying in {wait_time} seconds...")
-        #         import time
-        #         time.sleep(wait_time)
-        
-        logger.error(f"Failed to deliver voice outcome after {max_retries} attempts")
-        return False
-        
-    except Exception as e:
-        logger.error(f"Unexpected error sending voice outcome: {e}")
-        return False
-
-def schedule_retry(trigger: VoiceTrigger, delay_minutes: int) -> bool:
-    """
-    Schedule a retry by sending a delayed message to SQS
-    Returns True if successful, False otherwise
-    """
-    try:
-        if not SQS_QUEUE_URL:
-            logger.error("SQS queue URL not configured")
-            return False
-        
-        # Create retry trigger with incremented attempt number
-        retry_trigger = VoiceTrigger(
-            event_type=trigger.event_type,
-            correlation_id=trigger.correlation_id,
-            referral_id=trigger.referral_id,
-            trigger_source=trigger.trigger_source,
-            contact=trigger.contact,
-            script_id=trigger.script_id,
-            context=trigger.context,
-            policy=trigger.policy,
-            attempt_number=trigger.attempt_number + 1,
-            sip_trunk_id=trigger.sip_trunk_id
-        )
-        
-        response = sqs_client.send_message(
-            QueueUrl=SQS_QUEUE_URL,
-            MessageBody=retry_trigger.to_json(),
-            DelaySeconds=delay_minutes * 60,
-            MessageAttributes={
-                'retry_attempt': {
-                    'StringValue': str(retry_trigger.attempt_number),
-                    'DataType': 'Number'
-                },
-                'correlation_id': {
-                    'StringValue': retry_trigger.correlation_id,
-                    'DataType': 'String'
-                }
-            }
-        )
-        
-        logger.info(f"Retry scheduled: {retry_trigger.correlation_id} attempt {retry_trigger.attempt_number} in {delay_minutes} minutes")
-        return True
-        
-    except Exception as e:
-        logger.error(f"Failed to schedule retry: {e}")
-        return False
-
-def send_timebox_expired_outcome(trigger: VoiceTrigger) -> bool:
-    """Send TIMEBOX_EXPIRED outcome to Mladen's system"""
-    try:
-        outcome = VoiceOutcome(
-            event_type="VOICE_OUTCOME",
-            correlation_id=trigger.correlation_id,
-            referral_id=trigger.referral_id,
-            script_id=trigger.script_id,
-            attempt_number=trigger.attempt_number,
-            disposition=Disposition.NO_ANSWER,  # Use NO_ANSWER as closest match
-            connected=False,
-            voicemail_left=False,
-            escalation_required=False,
-            timestamp=datetime.utcnow().isoformat() + "Z",
-            audit=AuditInfo(
-                agent_version="lambda-1.0.0",
-                transcript_hash="",
-                recording_enabled=False
-            )
-        )
-        
-        # Record in database
-        db.record_voice_outcome(outcome)
-        
-        # Send to webhook
-        return send_voice_outcome(outcome)
-        
-    except Exception as e:
-        logger.error(f"Failed to send timebox expired outcome: {e}")
-        return False
-
 def lambda_handler(event, context):
     """
     Main Lambda handler for processing SQS messages
@@ -389,26 +248,7 @@ def lambda_handler(event, context):
             # Validate script is approved
             if not is_script_allowed(trigger.script_id):
                 logger.error(f"Script {trigger.script_id} not in approved registry")
-                # Send failure outcome
-                outcome = VoiceOutcome(
-                    event_type="VOICE_OUTCOME",
-                    correlation_id=trigger.correlation_id,
-                    referral_id=trigger.referral_id,
-                    script_id=trigger.script_id,
-                    attempt_number=trigger.attempt_number,
-                    disposition=Disposition.CALL_FAILED,
-                    connected=False,
-                    voicemail_left=False,
-                    escalation_required=False,
-                    timestamp=datetime.utcnow().isoformat() + "Z",
-                    audit=AuditInfo(
-                        agent_version="lambda-1.0.0",
-                        transcript_hash="",
-                        recording_enabled=False
-                    )
-                )
-                send_voice_outcome(outcome)
-                db.record_voice_outcome(outcome)
+                db.record_call_attempt(trigger, "SCRIPT_NOT_APPROVED", f"Script {trigger.script_id} not in registry")
                 failed_count += 1
                 continue
             
@@ -427,14 +267,7 @@ def lambda_handler(event, context):
             if not policy_validation['allowed']:
                 logger.info(f"Policy validation failed: {policy_validation['reason']}")
                 db.record_call_attempt(trigger, "POLICY_FAILED", policy_validation['reason'])
-                
-                # If timebox expired, send final outcome
-                if "expired" in policy_validation['reason'].lower():
-                    send_timebox_expired_outcome(trigger)
-                elif policy_validation.get('retry_after_minutes'):
-                    # Schedule retry if within policy limits
-                    schedule_retry(trigger, policy_validation['retry_after_minutes'])
-                
+                failed_count += 1
                 continue
             
             # Check DNC list
@@ -478,27 +311,6 @@ def lambda_handler(event, context):
             except api.TwirpError as e:
                 logger.error(f"LiveKit API error for {trigger.correlation_id}: {e}")
                 db.record_call_attempt(trigger, "LIVEKIT_API_ERROR", f"TwirpError: {e}")
-                
-                # Send failure outcome
-                outcome = VoiceOutcome(
-                    event_type="VOICE_OUTCOME",
-                    correlation_id=trigger.correlation_id,
-                    referral_id=trigger.referral_id,
-                    script_id=trigger.script_id,
-                    attempt_number=trigger.attempt_number,
-                    disposition=Disposition.CALL_FAILED,
-                    connected=False,
-                    voicemail_left=False,
-                    escalation_required=False,
-                    timestamp=datetime.utcnow().isoformat() + "Z",
-                    audit=AuditInfo(
-                        agent_version="lambda-1.0.0",
-                        transcript_hash="",
-                        recording_enabled=False
-                    )
-                )
-                send_voice_outcome(outcome)
-                db.record_voice_outcome(outcome)
                 failed_count += 1
                 
             except Exception as e:
@@ -511,27 +323,6 @@ def lambda_handler(event, context):
                     correlation_id=trigger.correlation_id,
                     details={'error': str(e), 'error_type': type(e).__name__}
                 )
-                
-                # Send failure outcome
-                outcome = VoiceOutcome(
-                    event_type="VOICE_OUTCOME",
-                    correlation_id=trigger.correlation_id,
-                    referral_id=trigger.referral_id,
-                    script_id=trigger.script_id,
-                    attempt_number=trigger.attempt_number,
-                    disposition=Disposition.CALL_FAILED,
-                    connected=False,
-                    voicemail_left=False,
-                    escalation_required=False,
-                    timestamp=datetime.utcnow().isoformat() + "Z",
-                    audit=AuditInfo(
-                        agent_version="lambda-1.0.0",
-                        transcript_hash="",
-                        recording_enabled=False
-                    )
-                )
-                send_voice_outcome(outcome)
-                db.record_voice_outcome(outcome)
                 failed_count += 1
                 
         except Exception as e:

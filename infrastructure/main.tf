@@ -65,6 +65,7 @@ resource "aws_dynamodb_table" "voice_call_attempts" {
   billing_mode   = "PAY_PER_REQUEST"
   hash_key       = "correlation_id"
   
+  # Primary key
   attribute {
     name = "correlation_id"
     type = "S"
@@ -87,7 +88,7 @@ resource "aws_dynamodb_table" "voice_call_attempts" {
     projection_type = "ALL"
   }
   
-  # GSI for querying by phone number (DNC checking)
+  # GSI for querying by phone number (DNC checking and call history)
   global_secondary_index {
     name            = "phone-index"
     hash_key        = "phone_e164"
@@ -289,7 +290,7 @@ resource "aws_iam_role_policy_attachment" "lambda_policy_attachment" {
   policy_arn = aws_iam_policy.lambda_policy.arn
 }
 
-# Lambda function
+# Lambda function for Call Initiation (processes SQS triggers)
 resource "aws_lambda_function" "voice_agent_lambda" {
   function_name = "${local.name_prefix}-call-initiator"
   role          = aws_iam_role.lambda_role.arn
@@ -318,6 +319,46 @@ resource "aws_lambda_function" "voice_agent_lambda" {
   tags = local.common_tags
 }
 
+# Lambda function for Outcome Processing (processes VOICE_OUTCOME callbacks)
+resource "aws_lambda_function" "outcome_processor_lambda" {
+  function_name = "${local.name_prefix}-outcome-processor"
+  role          = aws_iam_role.lambda_role.arn
+  
+  # Same deployment package but different handler
+  filename         = var.lambda_deployment_package
+  source_code_hash = filesha256(var.lambda_deployment_package)
+  
+  handler = "medmatch_voice_agent.outcome_processor.lambda_handler"
+  runtime = "python3.11"
+  timeout = 60  # 1 minute (shorter than call initiator)
+  
+  environment {
+    variables = {
+      ENVIRONMENT                = var.environment
+      SQS_QUEUE_URL             = aws_sqs_queue.voice_triggers.url
+      CALL_ATTEMPTS_TABLE       = aws_dynamodb_table.voice_call_attempts.name
+      AUDIT_LOG_TABLE           = aws_dynamodb_table.voice_audit_log.name
+      DNC_LIST_TABLE            = aws_dynamodb_table.voice_dnc_list.name
+    }
+  }
+  
+  tags = local.common_tags
+}
+
+# Lambda Function URL for Outcome Processor (HTTP endpoint for VOICE_OUTCOME callbacks)
+resource "aws_lambda_function_url" "outcome_processor_url" {
+  function_name      = aws_lambda_function.outcome_processor_lambda.function_name
+  authorization_type = "NONE"  # Public endpoint - consider AWS_IAM for production
+  
+  cors {
+    allow_credentials = false
+    allow_methods     = ["POST"]
+    allow_origins     = ["*"]  # Consider restricting in production
+    allow_headers     = ["content-type", "x-correlation-id", "user-agent"]
+    max_age          = 86400
+  }
+}
+
 # SQS trigger for Lambda
 resource "aws_lambda_event_source_mapping" "sqs_trigger" {
   event_source_arn = aws_sqs_queue.voice_triggers.arn
@@ -329,9 +370,17 @@ resource "aws_lambda_event_source_mapping" "sqs_trigger" {
   function_response_types = ["ReportBatchItemFailures"]
 }
 
-# CloudWatch Log Group for Lambda
+# CloudWatch Log Group for Call Initiator Lambda
 resource "aws_cloudwatch_log_group" "lambda_logs" {
   name              = "/aws/lambda/${aws_lambda_function.voice_agent_lambda.function_name}"
+  retention_in_days = 30
+  
+  tags = local.common_tags
+}
+
+# CloudWatch Log Group for Outcome Processor Lambda
+resource "aws_cloudwatch_log_group" "outcome_processor_logs" {
+  name              = "/aws/lambda/${aws_lambda_function.outcome_processor_lambda.function_name}"
   retention_in_days = 30
   
   tags = local.common_tags

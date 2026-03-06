@@ -166,7 +166,7 @@ def send_test_message(environment: str, region: str = 'us-east-1', phone_number:
         },
         "policy": {
             "max_attempts": 2,
-            "retry_interval_minutes": 30,
+            "retry_interval_minutes": 2,
             "timebox_hours": 24
         },
         "attempt_number": 1,

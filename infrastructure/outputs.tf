@@ -21,13 +21,39 @@ output "sqs_dlq_arn" {
   value       = aws_sqs_queue.voice_triggers_dlq.arn
 }
 
+output "call_initiator_function_name" {
+  description = "Name of the Call Initiator Lambda function"
+  value       = aws_lambda_function.voice_agent_lambda.function_name
+}
+
+output "call_initiator_function_arn" {
+  description = "ARN of the Call Initiator Lambda function"
+  value       = aws_lambda_function.voice_agent_lambda.arn
+}
+
+output "outcome_processor_function_name" {
+  description = "Name of the Outcome Processor Lambda function"
+  value       = aws_lambda_function.outcome_processor_lambda.function_name
+}
+
+output "outcome_processor_function_arn" {
+  description = "ARN of the Outcome Processor Lambda function"
+  value       = aws_lambda_function.outcome_processor_lambda.arn
+}
+
+output "outcome_processor_function_url" {
+  description = "Function URL for the Outcome Processor Lambda (for VOICE_OUTCOME callbacks)"
+  value       = aws_lambda_function_url.outcome_processor_url.function_url
+}
+
+# Legacy outputs for backward compatibility
 output "lambda_function_name" {
-  description = "Name of the Lambda function"
+  description = "Name of the main Lambda function (legacy - use call_initiator_function_name)"
   value       = aws_lambda_function.voice_agent_lambda.function_name
 }
 
 output "lambda_function_arn" {
-  description = "ARN of the Lambda function"
+  description = "ARN of the main Lambda function (legacy - use call_initiator_function_arn)"
   value       = aws_lambda_function.voice_agent_lambda.arn
 }
 

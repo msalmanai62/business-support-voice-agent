@@ -74,26 +74,45 @@ class VoiceAgentDB:
                     }
                 )
             else:
-                # Create new record
+                # Create new record - store ALL original trigger data for proper retries
                 response = self.call_attempts_table.put_item(
                     Item={
+                        # Core identifiers
                         'correlation_id': trigger.correlation_id,
                         'referral_id': trigger.referral_id,
-                        'phone_e164': trigger.contact.phone_e164,
                         'script_id': trigger.script_id,
+                        'trigger_source': trigger.trigger_source,
                         'attempt_number': trigger.attempt_number,
+                        
+                        # Contact information (all fields needed for retry)
+                        'entity_type': trigger.contact.entity_type,
+                        'phone_e164': trigger.contact.phone_e164,
+                        'call_window': trigger.contact.call_window,
+                        'timezone': trigger.contact.timezone,
+                        
+                        # Context information (all fields needed for retry)
+                        'org_name': trigger.context.org_name,
+                        'callback_number': trigger.context.callback_number,
+                        'secure_link_sent_channel': trigger.context.secure_link_sent_channel,
+                        'office_role': trigger.context.office_role,
+                        'referrer_org': trigger.context.referrer_org,
+                        
+                        # Policy information
                         'max_attempts': trigger.policy.max_attempts,
                         'retry_interval_minutes': trigger.policy.retry_interval_minutes,
                         'timebox_hours': trigger.policy.timebox_hours,
+                        
+                        # SIP trunk (if provided)
+                        'sip_trunk_id': trigger.sip_trunk_id or '',
+                        
+                        # Status and timestamps
                         'first_attempt_timestamp': timestamp,
                         'last_attempt_timestamp': timestamp,
                         'last_status': status,
-                        'call_window': trigger.contact.call_window,
-                        'timezone': trigger.contact.timezone,
-                        'trigger_source': trigger.trigger_source,
                         'notes': notes or "",
                         'created_at': timestamp,
                         'updated_at': timestamp,
+                        
                         # TTL: cleanup after 30 days
                         'ttl': int((datetime.utcnow() + timedelta(days=30)).timestamp())
                     }
