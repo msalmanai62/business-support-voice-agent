@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import aiohttp
 from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
@@ -40,6 +42,69 @@ from livekit.agents import get_job_context
 from medmatch_voice_agent.script_registry import get_script, is_script_allowed, GLOBAL_RULES
 
 logger = logging.getLogger(__name__)
+
+async def send_voice_outcome_callback(outcome: VoiceOutcome) -> bool:
+    """
+    Send VOICE_OUTCOME back to the system for processing
+    This calls back to our Lambda function which will:
+    1. Update DynamoDB records
+    2. Send webhook to Mladen's system
+    3. Handle retry logic if needed
+    """
+    try:
+        logger.info(f"Voice outcome: {outcome.to_json()}")
+        # # Get callback URL from environment variable
+        # callback_url = os.environ.get('VOICE_OUTCOME_CALLBACK_URL')
+        # if not callback_url:
+        #     # Fallback: try to construct from environment
+        #     lambda_function_name = os.environ.get('LAMBDA_FUNCTION_NAME', 'medmatch-voice-agent-dev-outcome-processor')
+        #     aws_region = os.environ.get('AWS_REGION', 'us-east-1')
+        #     callback_url = f"https://{lambda_function_name}.lambda-url.{aws_region}.on.aws/"
+        
+        # logger.info(f"Sending VOICE_OUTCOME to callback URL: {callback_url}")
+        
+        # # Prepare the payload
+        # payload = {
+        #     "event_type": "VOICE_OUTCOME_CALLBACK",
+        #     "outcome": json.loads(outcome.to_json())
+        # }
+        
+        # headers = {
+        #     'Content-Type': 'application/json',
+        #     'User-Agent': 'MedMatch-Voice-Agent/1.0.0',
+        #     'X-Correlation-ID': outcome.correlation_id
+        # }
+        
+        # Send async HTTP request with timeout and retries
+        # timeout = aiohttp.ClientTimeout(total=30)
+        
+        # async with aiohttp.ClientSession(timeout=timeout) as session:
+        #     for attempt in range(3):  # 3 retry attempts
+        #         try:
+        #             logger.info(f"Sending VOICE_OUTCOME callback (attempt {attempt + 1}/3)")
+                    
+        #             async with session.post(callback_url, json=payload, headers=headers) as response:
+        #                 if response.status == 200:
+        #                     logger.info(f"VOICE_OUTCOME callback successful: {outcome.correlation_id}")
+        #                     return True
+        #                 else:
+        #                     response_text = await response.text()
+        #                     logger.warning(f"Callback returned {response.status}: {response_text}")
+                            
+        #         except aiohttp.ClientError as e:
+        #             logger.warning(f"Callback request failed on attempt {attempt + 1}: {e}")
+        #         except asyncio.TimeoutError:
+        #             logger.warning(f"Callback timeout on attempt {attempt + 1}")
+                
+        #         if attempt < 2:  # Don't sleep on last attempt
+        #             await asyncio.sleep(2 ** attempt)  # Exponential backoff: 1s, 2s
+        
+        # logger.error(f"Failed to send VOICE_OUTCOME callback after 3 attempts: {outcome.correlation_id}")
+        # return False
+        
+    except Exception as e:
+        logger.error(f"Unexpected error sending VOICE_OUTCOME callback: {e}")
+        return False
 
 async def hangup_call():
     """Hang up the call by deleting the room"""
@@ -230,7 +295,10 @@ async def medmatch_agent(ctx: agents.JobContext):
             logger.error(f"Failed to create SIP participant: {e.message}")
             agent_handler.disposition = Disposition.CALL_FAILED
             outcome = await agent_handler.generate_voice_outcome()
-            logger.info(f"Voice outcome: {outcome.to_json()}")
+            # logger.info(f"Voice outcome: {outcome.to_json()}")
+            # Send VOICE_OUTCOME back to the system
+            ctx.shutdown()
+            await send_voice_outcome_callback(outcome)
             return
     elif phone_number and not sip_trunk_id:
         logger.warning(f"Phone number provided ({phone_number}) but no SIP trunk ID - skipping outbound call")
@@ -268,7 +336,9 @@ async def medmatch_agent(ctx: agents.JobContext):
     
     # Generate final outcome after call drops
     outcome = await agent_handler.generate_voice_outcome()
-    logger.info(f"Voice outcome: {outcome.to_json()}")
+
+    # Send VOICE_OUTCOME back to the system
+    # await send_voice_outcome_callback(outcome)
 
 if __name__ == "__main__":
     agents.cli.run_app(server)

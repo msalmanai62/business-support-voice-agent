@@ -17,3 +17,8 @@ botocore
 python-dotenv
 pydantic
 requests
+pytz
+idna
+charset-normalizer
+certifi
+urllib3

@@ -14,3 +14,12 @@ __pycache__/
 
 livekit.toml
 /additional_scripts
+
+/sqs_lambda_test/
+tests/
+.terraform/
+terraform.tfstate.d
+terraform.tfvars.local
+*.tfplan
+*.hcl
+deployment
