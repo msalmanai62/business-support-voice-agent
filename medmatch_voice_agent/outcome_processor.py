@@ -35,6 +35,16 @@ if CALL_ATTEMPTS_TABLE and AUDIT_LOG_TABLE and DNC_LIST_TABLE:
 # AWS SSM client for parameter retrieval
 ssm_client = boto3.client('ssm')
 
+def convert_decimals_to_numbers(obj):
+    """Recursively convert Decimal objects in a dictionary to numbers"""
+    if isinstance(obj, dict):
+        return {k: convert_decimals_to_numbers(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_decimals_to_numbers(v) for v in obj]
+    elif isinstance(obj, Decimal):
+        return int(obj) if obj % 1 == 0 else float(obj)
+    else:
+        return obj
 
 def parse_audit_info(audit_data: Any) -> Optional[AuditInfo]:
     """Parse audit data from JSON into AuditInfo object"""
@@ -327,14 +337,17 @@ def lambda_handler(event, context):
             if (outcome.attempt_number < attempts_record['max_attempts'] and
                 not db.is_timebox_expired(attempts_record)):
                 
-                # Schedule retry
-                retry_delay = attempts_record['retry_interval_minutes']
-                success = schedule_retry_from_outcome(outcome, retry_delay)
+                # Schedule retry with a short SQS delay (1 minute for quick processing)
+                # The retry interval enforcement is based on time since FIRST attempt, not SQS delay
+                sqs_delay_minutes = 1  # Quick processing delay
+                success = schedule_retry_from_outcome(outcome, delay_minutes=sqs_delay_minutes)
                 
                 if success:
-                    logger.info(f"Retry scheduled for {outcome.correlation_id} in {retry_delay} minutes")
+                    retry_interval_minutes = attempts_record['retry_interval_minutes']
+                    logger.info(f"Retry scheduled for {outcome.correlation_id} in {sqs_delay_minutes} minutes (retry interval: {retry_interval_minutes} min since first attempt)")
                     processing_results['retry_scheduled'] = True
-                    processing_results['retry_delay'] = retry_delay
+                    processing_results['retry_delay'] = sqs_delay_minutes
+                    processing_results['retry_interval'] = retry_interval_minutes
                 else:
                     logger.error(f"Failed to schedule retry for {outcome.correlation_id}")
                     processing_results['retry_scheduled'] = False
@@ -374,7 +387,6 @@ def lambda_handler(event, context):
         }
         
     except Exception as e:
-        raise
         logger.error(f"Error processing VOICE_OUTCOME callback: {e}")
         return {
             'statusCode': 500,
@@ -384,7 +396,7 @@ def lambda_handler(event, context):
             })
         }
 
-def schedule_retry_from_outcome(outcome: VoiceOutcome, delay_minutes: int) -> bool:
+def schedule_retry_from_outcome(outcome: VoiceOutcome, delay_minutes: int=1) -> bool:
     """
     Schedule a retry call based on the VOICE_OUTCOME
     This recreates the original VOICE_TRIGGER with incremented attempt number
@@ -401,6 +413,9 @@ def schedule_retry_from_outcome(outcome: VoiceOutcome, delay_minutes: int) -> bo
         if not attempts_record:
             logger.error(f"Cannot find original attempt record for {outcome.correlation_id}")
             return False
+        
+        # Ensure all values are JSON serializable (convert any remaining Decimals)
+        attempts_record = convert_decimals_to_numbers(attempts_record)
         
         # Reconstruct the VOICE_TRIGGER for retry using stored original data
         retry_trigger = {
@@ -456,7 +471,6 @@ def schedule_retry_from_outcome(outcome: VoiceOutcome, delay_minutes: int) -> bo
         
     except Exception as e:
         logger.error(f"Failed to schedule retry: {e}")
-        raise
         return False
 
 def handle_escalation(outcome: VoiceOutcome, attempts_record: Dict[str, Any]) -> bool:

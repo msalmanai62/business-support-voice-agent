@@ -10,10 +10,22 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
 from botocore.exceptions import ClientError
+from decimal import Decimal
 
 from .models import VoiceTrigger, VoiceOutcome, Disposition
 
 logger = logging.getLogger(__name__)
+
+def convert_decimals(obj):
+    """Convert Decimal objects to regular Python numbers"""
+    if isinstance(obj, dict):
+        return {k: convert_decimals(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_decimals(v) for v in obj]
+    elif isinstance(obj, Decimal):
+        return int(obj) if obj % 1 == 0 else float(obj)
+    else:
+        return obj
 
 class VoiceAgentDB:
     """Database operations for the MedMatch Voice Agent"""
@@ -138,7 +150,9 @@ class VoiceAgentDB:
             response = self.call_attempts_table.get_item(
                 Key={'correlation_id': correlation_id}
             )
-            return response.get('Item')
+            item = response.get('Item')
+            # Convert Decimal objects to regular Python numbers to avoid JSON serialization issues
+            return convert_decimals(item) if item else None
             
         except ClientError as e:
             logger.error(f"Failed to get call attempts: {e}")
@@ -205,20 +219,23 @@ class VoiceAgentDB:
                 result['reason'] = f"Timebox expired ({attempts_record['timebox_hours']} hours)"
                 return result
             
-            # Check retry interval (only for retry attempts)
+            # Check if we're still within the retry window (measured from FIRST attempt)
             if trigger.attempt_number > 1:
-                last_attempt = datetime.fromisoformat(
-                    attempts_record['last_attempt_timestamp'].replace('Z', '+00:00')
+                first_attempt = datetime.fromisoformat(
+                    attempts_record['first_attempt_timestamp'].replace('Z', '+00:00')
                 )
-                time_since_last = datetime.now(timezone.utc) - last_attempt
-                required_interval = timedelta(minutes=attempts_record['retry_interval_minutes'])
+                time_since_first = datetime.now(timezone.utc) - first_attempt
+                retry_window = timedelta(minutes=attempts_record['retry_interval_minutes'])
                 
-                if time_since_last < required_interval:
-                    minutes_to_wait = int((required_interval - time_since_last).total_seconds() / 60)
+                if time_since_first > retry_window:
+                    minutes_elapsed = int(time_since_first.total_seconds() / 60)
+                    logger.info(f"Retry window check: first_attempt={first_attempt}, time_since_first={minutes_elapsed} min, retry_window={attempts_record['retry_interval_minutes']} min")
                     result['allowed'] = False
-                    result['reason'] = f"Retry interval not met (wait {minutes_to_wait} minutes)"
-                    result['retry_after_minutes'] = minutes_to_wait
+                    result['reason'] = f"Retry window expired ({minutes_elapsed} minutes since first attempt, limit: {attempts_record['retry_interval_minutes']} minutes)"
                     return result
+                else:
+                    minutes_elapsed = int(time_since_first.total_seconds() / 60)
+                    logger.info(f"Retry allowed: {minutes_elapsed} minutes since first attempt (within {attempts_record['retry_interval_minutes']} minute window)")
         
         return result
 
