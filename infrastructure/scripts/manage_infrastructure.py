@@ -14,9 +14,20 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 import argparse
 
+from dotenv import load_dotenv
+load_dotenv()
+
+SECRET_KEY = os.environ.get('aws_access_key_id')
+ACCESS_KEY = os.environ.get('aws_secret_access_key')
+
 def get_boto3_client(service: str, region: str = 'us-east-1'):
     """Get boto3 client for a service"""
-    return boto3.client(service, region_name=region)
+    return boto3.client(
+        service_name=service, 
+        region_name=region,
+        aws_access_key_id=ACCESS_KEY,
+        aws_secret_access_key=SECRET_KEY,
+        )
 
 def check_infrastructure_status(environment: str, region: str = 'us-east-1') -> Dict[str, Any]:
     """Check the status of all infrastructure components"""
