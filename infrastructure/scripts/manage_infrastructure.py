@@ -17,8 +17,8 @@ import argparse
 from dotenv import load_dotenv
 load_dotenv()
 
-SECRET_KEY = os.environ.get('aws_access_key_id')
-ACCESS_KEY = os.environ.get('aws_secret_access_key')
+ACCESS_KEY= os.environ.get('aws_access_key_id')
+SECRET_KEY  = os.environ.get('aws_secret_access_key')
 
 def get_boto3_client(service: str, region: str = 'us-east-1'):
     """Get boto3 client for a service"""
