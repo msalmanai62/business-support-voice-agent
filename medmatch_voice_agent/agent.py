@@ -131,6 +131,8 @@ class MedMatchAgent(Agent):
         self.connected = False
         self.voicemail_left = False
         self.escalation_required = False
+        self.transcript: str = ""
+        self.recording_url: Optional[str] = None
         
 
         end_call_tool = EndCallTool(
@@ -221,20 +223,28 @@ class MedMatchAgent(Agent):
 
     @agents.function_tool(description="Call this tool if you detect a voicemail system, AFTER hearing the voicemail greeting beep.")
     async def detected_voicemail(self, ctx: RunContext):
-        """Handle voicemail detection and leave message"""
+        """Handle voicemail detection and leave message - actually speaks the voicemail"""
         self.voicemail_left = True
+        logger.info("Voicemail detected - leaving message")
         
         # Get the voicemail template to read
         voicemail_template = self.script_def.format_voicemail(self.context)
         
-        return f"Please read the following voicemail message exactly as written: '{voicemail_template}'. Then call set_disposition('VOICEMAIL_LEFT') and end the call."
+        # Actually speak the voicemail message (this is the fix!)
+        voicemail_instructions = f"Read the following voicemail message exactly as written, then pause for 2 seconds, then say 'Thank you' and hang up: '{voicemail_template}'"
+        await self.session.generate_reply(instructions=voicemail_instructions)
+        
+        # Set disposition and return guidance
+        self.disposition = Disposition.VOICEMAIL_LEFT
+        
+        return f"Voicemail message has been left. Disposition is now set to VOICEMAIL_LEFT. Please use the end call tool to hang up now."
         
     def generate_transcript_hash(self, transcript: str) -> str:
         """Generate SHA-256 hash of transcript for audit"""
         return hashlib.sha256(transcript.encode('utf-8')).hexdigest()
 
-    async def generate_voice_outcome(self, transcript: str = "") -> VoiceOutcome:
-        """Generate the voice outcome event"""
+    async def generate_voice_outcome(self) -> VoiceOutcome:
+        """Generate the voice outcome event with transcript data"""
         return VoiceOutcome(
             event_type="VOICE_OUTCOME",
             correlation_id=self.voice_trigger.correlation_id,
@@ -248,18 +258,63 @@ class MedMatchAgent(Agent):
             timestamp=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             audit=AuditInfo(
                 agent_version="voice-agent-1.0.0",
-                transcript_hash=self.generate_transcript_hash(transcript),
-                recording_enabled=False
+                transcript_hash=self.generate_transcript_hash(self.transcript),
+                recording_enabled=bool(self.recording_url)
             )
         )
 
 # Create the agent server
 server = AgentServer()
 
+async def on_session_end(ctx: agents.JobContext, agent_handler: MedMatchAgent) -> None:
+    """Callback to capture session report with transcript and recording data"""
+    try:
+        logger.info("Session ending - capturing transcript and recording data")
+        
+        # Get the session report which includes transcript and recording metadata
+        report = ctx.make_session_report()
+        
+        # Extract transcript from chat_history (ChatContext object)
+        transcript_parts = []
+        if report and hasattr(report, 'chat_history'):
+            # chat_history is a ChatContext object with items property
+            for item in report.chat_history.items:
+                # Each item is a ChatMessage with role and content (list of ChatContent)
+                role = item.role if hasattr(item, 'role') else 'unknown'
+                
+                # content is a list of ChatContent objects (strings or other content types)
+                if hasattr(item, 'content') and item.content:
+                    # Extract text from content list
+                    text_parts = []
+                    for content_item in item.content:
+                        if isinstance(content_item, str):
+                            text_parts.append(content_item)
+                        elif hasattr(content_item, 'text'):
+                            text_parts.append(content_item.text)
+                    
+                    if text_parts:
+                        transcript_parts.append(f"{role}: {' '.join(text_parts)}")
+        
+        # Store the full transcript
+        agent_handler.transcript = "\n".join(transcript_parts) if transcript_parts else ""
+        
+        # Extract recording path if available
+        if report and hasattr(report, 'audio_recording_path') and report.audio_recording_path:
+            # audio_recording_path is a Path object
+            agent_handler.recording_url = str(report.audio_recording_path.absolute())
+        
+        logger.info(f"Transcript captured: {len(agent_handler.transcript)} chars, Recording path: {agent_handler.recording_url}")
+        
+    except Exception as e:
+        logger.error(f"Error capturing session report: {e}", exc_info=True)
+
 @server.rtc_session(agent_name="medmatch-voice-agent")
 async def medmatch_agent(ctx: agents.JobContext):
     """Main entrypoint for the MedMatch voice agent"""
     logger.info("MedMatch Voice Agent starting...")
+    
+    # Store agent_handler reference for session end callback
+    agent_handler = None
     
     try:
         voice_trigger = VoiceTrigger.from_json(ctx.job.metadata)
@@ -278,10 +333,13 @@ async def medmatch_agent(ctx: agents.JobContext):
 
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
+
     
     if phone_number and sip_trunk_id:
         logger.info(f"Placing outbound call to {phone_number} using trunk {sip_trunk_id}")
         try:
+            # Connect to the room
+            await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
             await ctx.api.sip.create_sip_participant(
                 api.CreateSIPParticipantRequest(
                     room_name=ctx.room.name,
@@ -295,13 +353,28 @@ async def medmatch_agent(ctx: agents.JobContext):
             agent_handler.connected = True
             logger.info("Call connected successfully")
         except api.TwirpError as e:
-            logger.error(f"Failed to create SIP participant: {e.message}")
-            agent_handler.disposition = Disposition.CALL_FAILED
+            logger.error(f"SIP call failed (TwirpError): {e.message}")
+            agent_handler.disposition = Disposition.NO_ANSWER
             outcome = await agent_handler.generate_voice_outcome()
-            # Send VOICE_OUTCOME back to the system
-            logger.info("Sending failed call outcome")
             await send_voice_outcome_callback(outcome)
-            ctx.shutdown()
+            logger.info("Failed call outcome sent - shutting down")
+            return
+        except Exception as e:
+            # Catch all other exceptions (network errors, declined calls, etc.)
+            error_type = type(e).__name__
+            logger.error(f"SIP call failed ({error_type}): {str(e)}")
+            
+            # Determine disposition based on error type
+            if "ServerDisconnectedError" in error_type or "declined" in str(e).lower() or "busy" in str(e).lower():
+                agent_handler.disposition = Disposition.NO_ANSWER
+                logger.info("Call was declined, busy, or not answered")
+            else:
+                agent_handler.disposition = Disposition.CALL_FAILED
+                logger.info("Call failed for unknown reason")
+            
+            outcome = await agent_handler.generate_voice_outcome()
+            await send_voice_outcome_callback(outcome)
+            logger.info("Failed call outcome sent - shutting down")
             return
     elif phone_number and not sip_trunk_id:
         logger.warning(f"Phone number provided ({phone_number}) but no SIP trunk ID - skipping outbound call")
@@ -317,8 +390,8 @@ async def medmatch_agent(ctx: agents.JobContext):
             turn_detection=TurnDetection(
                 type="server_vad",
                 threshold=0.5,
-                prefix_padding_ms=400,
-                silence_duration_ms=700,
+                prefix_padding_ms=300,  # Reduced from 400ms for faster response
+                silence_duration_ms=500,  # Reduced from 700ms for faster turn detection
             )
         ),
     )
@@ -339,16 +412,16 @@ async def medmatch_agent(ctx: agents.JobContext):
             audio_input=room_io.AudioInputOptions(sample_rate=16000)
         )
     )
-    
-    # Connect to the room
-    await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
-    
+        
     # Wait for the call to end (room disconnection)
     # The agent will interact automatically via the session
     # The call ends when: 1) end_call tool is used, 2) SIP participant disconnects, or 3) room is deleted
     await call_ended.wait()
     
-    # Generate final outcome after call completes
+    # Capture session data before generating outcome (only once, after call ends)
+    await on_session_end(ctx, agent_handler)
+    
+    # Generate final outcome after call completes (now with transcript data)
     outcome = await agent_handler.generate_voice_outcome()
 
     # Send VOICE_OUTCOME back to the system
