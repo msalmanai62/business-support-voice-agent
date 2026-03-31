@@ -299,6 +299,7 @@ async def medmatch_agent(ctx: agents.JobContext):
             agent_handler.disposition = Disposition.CALL_FAILED
             outcome = await agent_handler.generate_voice_outcome()
             # Send VOICE_OUTCOME back to the system
+            logger.info("Sending failed call outcome")
             await send_voice_outcome_callback(outcome)
             ctx.shutdown()
             return
@@ -309,22 +310,28 @@ async def medmatch_agent(ctx: agents.JobContext):
 
     session = AgentSession(
         llm=openai.realtime.RealtimeModel(
-            model='gpt-realtime',
-            modalities = ["audio"],
+            model='gpt-4o-realtime-preview-2024-12-17',
+            modalities=["text", "audio"],
             voice="alloy",
             temperature=0.1,
             turn_detection=TurnDetection(
-                type="semantic_vad",
-                eagerness="medium",
+                type="server_vad",
                 threshold=0.5,
-                prefix_padding_ms=300,
-                silence_duration_ms=500,
-                create_response=True,
-                interrupt_response=True,
-        )
+                prefix_padding_ms=400,
+                silence_duration_ms=700,
+            )
         ),
     )
 
+    # Create an event to signal when the call ends
+    call_ended = asyncio.Event()
+    
+    # Listen for room disconnection to know when call ends
+    @ctx.room.on("disconnected")
+    def on_disconnected():
+        call_ended.set()
+    
+    # Start the session
     await session.start(
         room=ctx.room,
         agent=agent_handler,
@@ -332,11 +339,16 @@ async def medmatch_agent(ctx: agents.JobContext):
             audio_input=room_io.AudioInputOptions(sample_rate=16000)
         )
     )
-    await ctx.connect()
-
-    # Note: Agent will interact automatically. The tools dictate when and how the call ends.
     
-    # Generate final outcome after call drops
+    # Connect to the room
+    await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
+    
+    # Wait for the call to end (room disconnection)
+    # The agent will interact automatically via the session
+    # The call ends when: 1) end_call tool is used, 2) SIP participant disconnects, or 3) room is deleted
+    await call_ended.wait()
+    
+    # Generate final outcome after call completes
     outcome = await agent_handler.generate_voice_outcome()
 
     # Send VOICE_OUTCOME back to the system

@@ -28,12 +28,12 @@ async def test_agent_dispatch():
         "referral_id": "ref-manual-001",
         "trigger_source": "MANUAL_TEST",
         "contact": {
-            "entity_type": "PROVIDER",
+            "entity_type": "PATIENT",
             "phone_e164": "+923440049863",
             "call_window": "09:00-17:00",
             "timezone": "America/New_York"
         },
-        "script_id": "PROVIDER_RECEIPT_CONFIRMATION_V1",
+        "script_id": "PATIENT_CONSENT_REMINDER_V1",
         "context": {
             "org_name": "MedMatch",
             "callback_number": "+923207822110",
@@ -41,7 +41,7 @@ async def test_agent_dispatch():
             "office_role": "referral coordinator"
         },
         "policy": {
-            "max_attempts": 3,
+            "max_attempts": 1,
             "retry_interval_minutes": 60,
             "timebox_hours": 48
         },
