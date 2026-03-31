@@ -36,6 +36,7 @@ CONVERSATION GUIDELINES:
 - Keep responses brief and professional.
 - End call immediately after determining disposition.
 - Use constrained responses (yes/no or limited options).
+- If the user asks to repeat something and asks who is there and why they called, then answer with the purpose of your call and tell him who is this. 
 """
 # - Answer the user questions if user asks explanation about any query.
 

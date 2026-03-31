@@ -241,6 +241,7 @@ class MedMatchAgent(Agent):
         
     def generate_transcript_hash(self, transcript: str) -> str:
         """Generate SHA-256 hash of transcript for audit"""
+        print("============== Transcript ==================\n", transcript)
         return hashlib.sha256(transcript.encode('utf-8')).hexdigest()
 
     async def generate_voice_outcome(self) -> VoiceOutcome:
@@ -386,7 +387,7 @@ async def medmatch_agent(ctx: agents.JobContext):
             model='gpt-4o-realtime-preview-2024-12-17',
             modalities=["text", "audio"],
             voice="alloy",
-            temperature=0.1,
+            temperature=0.7,
             turn_detection=TurnDetection(
                 type="server_vad",
                 threshold=0.5,
