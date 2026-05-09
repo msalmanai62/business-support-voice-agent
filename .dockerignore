@@ -1,47 +1,72 @@
-# Python bytecode and artifacts
-**/__pycache__/
-**/*.py[cod]
-**/*.pyo
-**/*.pyd
-**/*.egg-info/
-**/dist/
-**/build/
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
 
 # Virtual environments
-**/.venv/
-**/venv/
+venv/
+ENV/
+env/
+.venv/
 
-# Caches and test output
-**/.cache/
-**/.pytest_cache/
-**/.ruff_cache/
-**/coverage/
-
-# Logs and temp files
-**/*.log
-**/*.gz
-**/*.tgz
-**/.tmp
-**/.cache
-
-# Environment variables
-**/.env
-**/.env.*
-
-# VCS, editor, OS
-.git
-.gitignore
-.gitattributes
-.github/
+# IDEs
 .idea/
 .vscode/
+*.swp
+*.swo
+*~
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Database
+*.db
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# OS
 .DS_Store
+Thumbs.db
 
-# Project docs and misc
-LICENSE
+# Git
+.git/
+.gitignore
 
-# Project tests
-test/
-tests/
-eval/
-evals/
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Documentation (build)
+site/
+
+# Docker
+docker-compose*.yml
+Dockerfile*
+.docker/
+
+# Data (mount as volumes instead)
+postgres_data/
+redis_data/

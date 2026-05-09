@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""
+Outbound Call Script
+Initiates outbound calls directly without SQS/Lambda
+"""
+
+import asyncio
+import json
+import logging
+import os
+import sys
+from datetime import datetime, timezone, timedelta
+from typing import Optional, Dict, Any
+
+import pytz
+from dotenv import load_dotenv
+
+# Add project root to path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from voice_agent.models import (
+    VoiceTrigger, ContactInfo, CallPolicy, 
+    CallDirection, CallStatus, Disposition
+)
+from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.utils.redis_client import check_kill_switch
+from voice_agent.utils.call_policy import validate_call_window, should_make_call
+
+# Setup logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+load_dotenv()
+
+# LiveKit configuration
+LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
+LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
+LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
+SIP_TRUNK_ID = os.environ.get("SIP_TRUNK_ID", "")
+
+
+def generate_room_name() -> str:
+    """Generate unique room name for the call"""
+    random_suffix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    return f"voice-call-{random_suffix}"
+
+
+def create_voice_trigger(
+    phone_number: str,
+    contact_name: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
+    call_window_start: Optional[str] = None,
+    call_window_end: Optional[str] = None,
+    timezone: str = "America/New_York",
+    max_attempts: int = 3,
+    sip_trunk_id: Optional[str] = None
+) -> VoiceTrigger:
+    """Create a voice trigger for outbound call"""
+
+    trigger = VoiceTrigger(
+        contact=ContactInfo(
+            phone_e164=phone_number,
+            name=contact_name,
+            call_window_start=call_window_start,
+            call_window_end=call_window_end,
+            timezone=timezone
+        ),
+        policy=CallPolicy(
+            max_attempts=max_attempts,
+            retry_interval_minutes=60,
+            timebox_hours=48
+        ),
+        sip_trunk_id=sip_trunk_id or SIP_TRUNK_ID,
+        attempt_number=1,
+        context=context or {
+            "org_name": os.environ.get("ORG_NAME", "Business Support"),
+            "callback_number": os.environ.get("CALLBACK_NUMBER", ""),
+            "triggered_by": "manual_script"
+        }
+    )
+
+    return trigger
+
+
+async def dispatch_agent_job(trigger: VoiceTrigger, room_name: str) -> Optional[str]:
+    """
+    Dispatch agent job to LiveKit
+    Returns job ID if successful
+    """
+    from livekit import api
+    
+    try:
+        lk_api = api.LiveKitAPI(
+            url=LIVEKIT_URL,
+            api_key=LIVEKIT_API_KEY,
+            api_secret=LIVEKIT_API_SECRET
+        )
+        
+        dispatch_request = api.CreateAgentDispatchRequest(
+            agent_name="business-support-agent",
+            room=room_name,
+            metadata=trigger.model_dump_json()
+        )
+        
+        response = await lk_api.agent_dispatch.create_dispatch(dispatch_request)
+        
+        logger.info(f"Agent dispatched successfully, job_id: {response.id}")
+        
+        await lk_api.aclose()
+        return response.id
+        
+    except Exception as e:
+        logger.error(f"Failed to dispatch agent: {e}")
+        return None
+
+
+def initiate_outbound_call(
+    phone_number: str,
+    contact_name: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
+    call_window_start: Optional[str] = None,
+    call_window_end: Optional[str] = None,
+    timezone: str = "America/New_York",
+    skip_validation: bool = False
+) -> Dict[str, Any]:
+    """
+    Initiate an outbound call
+    
+    Args:
+        phone_number: Phone number in E.164 format (e.g., +15551234567)
+        contact_name: Optional contact name
+        context: Optional context dict with org_name, callback_number, etc.
+        call_window_start: Start of call window (HH:MM)
+        call_window_end: End of call window (HH:MM)
+        timezone: Timezone for call window
+        skip_validation: Skip policy validation (use with caution)
+        
+    Returns:
+        Dict with call initiation result
+    """
+    
+    # Check kill switch
+    if check_kill_switch():
+        logger.warning("Kill switch is ON - call blocked")
+        return {
+            "success": False,
+            "error": "Agent is disabled via kill switch",
+            "correlation_id": None
+        }
+    
+    # Check DNC list
+    with VoiceAgentDB() as db:
+        if db.is_phone_on_dnc_list(phone_number):
+            logger.warning(f"Phone {phone_number} is on DNC list - call blocked")
+            return {
+                "success": False,
+                "error": "Phone number is on Do Not Call list",
+                "correlation_id": None
+            }
+    
+    # Create voice trigger
+    trigger = create_voice_trigger(
+        phone_number=phone_number,
+        contact_name=contact_name,
+        context=context,
+        call_window_start=call_window_start,
+        call_window_end=call_window_end,
+        timezone=timezone
+    )
+    
+    # Validate call window (unless skipped)
+    if not skip_validation and (call_window_start and call_window_end):
+        window_validation = validate_call_window(
+            call_window_start, call_window_end, timezone
+        )
+        if not window_validation['allowed']:
+            logger.info(f"Outside call window: {window_validation['reason']}")
+            
+            # Create postponed session
+            with VoiceAgentDB() as db:
+                session = db.create_call_session(
+                    correlation_id=trigger.correlation_id,
+                    direction=CallDirection.OUTBOUND,
+                    phone_e164=phone_number,
+                    contact_name=contact_name,
+                    sip_trunk_id=trigger.sip_trunk_id,
+                    call_window_start=call_window_start,
+                    call_window_end=call_window_end,
+                    timezone=timezone,
+                    context=context
+                )
+                db.update_call_status(
+                    correlation_id=trigger.correlation_id,
+                    status=CallStatus.POSTPONED,
+                    notes=f"Outside call window: {window_validation['reason']}"
+                )
+            
+            return {
+                "success": False,
+                "error": f"Outside call window: {window_validation['reason']}",
+                "correlation_id": trigger.correlation_id,
+                "status": "postponed"
+            }
+    
+    # Create call session
+    try:
+        with VoiceAgentDB() as db:
+            session = db.create_call_session(
+                correlation_id=trigger.correlation_id,
+                direction=CallDirection.OUTBOUND,
+                phone_e164=phone_number,
+                contact_name=contact_name,
+                sip_trunk_id=trigger.sip_trunk_id,
+                call_window_start=call_window_start,
+                call_window_end=call_window_end,
+                timezone=timezone,
+                context=context,
+                room_name=generate_room_name()
+            )
+            
+            db.log_audit_event(
+                event_type="CALL_INITIATED",
+                correlation_id=trigger.correlation_id,
+                details={
+                    "phone_e164": phone_number,
+                    "sip_trunk_id": trigger.sip_trunk_id,
+                    "triggered_by": "outbound_script"
+                }
+            )
+    except Exception as e:
+        logger.error(f"Failed to create call session: {e}")
+        return {
+            "success": False,
+            "error": f"Database error: {str(e)}",
+            "correlation_id": trigger.correlation_id
+        }
+    
+    # Dispatch agent job
+    try:
+        job_id = asyncio.run(dispatch_agent_job(trigger, session.room_name))
+        
+        if job_id:
+            logger.info(f"Call initiated successfully: {trigger.correlation_id}")
+            
+            with VoiceAgentDB() as db:
+                db.update_call_status(
+                    correlation_id=trigger.correlation_id,
+                    status=CallStatus.INITIATED,
+                    notes=f"Job ID: {job_id}, Room: {session.room_name}"
+                )
+            
+            return {
+                "success": True,
+                "correlation_id": trigger.correlation_id,
+                "job_id": job_id,
+                "room_name": session.room_name,
+                "status": "initiated"
+            }
+        else:
+            logger.error("Failed to dispatch agent job")
+            
+            with VoiceAgentDB() as db:
+                db.update_call_status(
+                    correlation_id=trigger.correlation_id,
+                    status=CallStatus.FAILED,
+                    notes="Failed to dispatch agent job"
+                )
+            
+            return {
+                "success": False,
+                "error": "Failed to dispatch agent job",
+                "correlation_id": trigger.correlation_id
+            }
+            
+    except Exception as e:
+        logger.error(f"Error dispatching call: {e}")
+        
+        with VoiceAgentDB() as db:
+            db.update_call_status(
+                correlation_id=trigger.correlation_id,
+                status=CallStatus.FAILED,
+                notes=f"Dispatch error: {str(e)}"
+            )
+        
+        return {
+            "success": False,
+            "error": str(e),
+            "correlation_id": trigger.correlation_id
+        }
+
+
+def main():
+    """CLI entry point"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Initiate outbound voice call")
+    parser.add_argument("phone", help="Phone number in E.164 format (e.g., +15551234567)")
+    parser.add_argument("--name", help="Contact name")
+    parser.add_argument("--org", help="Organization name")
+    parser.add_argument("--callback", help="Callback number")
+    parser.add_argument("--window-start", help="Call window start (HH:MM)")
+    parser.add_argument("--window-end", help="Call window end (HH:MM)")
+    parser.add_argument("--timezone", default="America/New_York", help="Timezone (default: America/New_York)")
+    parser.add_argument("--skip-validation", action="store_true", help="Skip policy validation")
+    
+    args = parser.parse_args()
+    
+    # Build context
+    context = {}
+    if args.org:
+        context["org_name"] = args.org
+    if args.callback:
+        context["callback_number"] = args.callback
+    
+    # Make call
+    result = initiate_outbound_call(
+        phone_number=args.phone,
+        contact_name=args.name,
+        context=context if context else None,
+        call_window_start=args.window_start,
+        call_window_end=args.window_end,
+        timezone=args.timezone,
+        skip_validation=args.skip_validation
+    )
+    
+    # Print result
+    print(json.dumps(result, indent=2, default=str))
+    
+    return 0 if result["success"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

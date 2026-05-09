@@ -1,24 +1,34 @@
-# MedMatch Voice Agent Requirements
+# Business Support Voice Agent Requirements
 # Core LiveKit dependencies
-livekit-agents
+livekit-agents~=1.4
 livekit-api
 livekit-plugins-deepgram
 livekit-plugins-openai
 livekit-plugins-cartesia
 livekit-plugins-silero
 livekit-plugins-turn_detector
-livekit-agents[google]
 
-# AWS dependencies for Lambda
-boto3
-botocore
+# Database dependencies
+psycopg2-binary
+alembic
+sqlalchemy
+
+# Redis for kill switch and caching
+redis
+
+# RAG / Vector Store dependencies
+langchain-openai
+langchain-text-splitters
+langchain-community
+langchain-pinecone
+pinecone-client
+
+# Document processing
+pypdf
 
 # Utility dependencies
 python-dotenv
 pydantic
 requests
 pytz
-idna
-charset-normalizer
-certifi
-urllib3
+python-dateutil

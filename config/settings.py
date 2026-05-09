@@ -1,0 +1,96 @@
+"""
+Application Settings and Configuration
+"""
+
+import os
+from typing import Optional
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables"""
+    
+    # Application
+    APP_NAME: str = "Business Support Voice Agent"
+    APP_VERSION: str = "2.0.0"
+    ENVIRONMENT: str = "development"
+    DEBUG: bool = False
+    LOG_LEVEL: str = "INFO"
+    
+    # Database
+    DATABASE_URL: Optional[str] = None
+    DB_HOST: str = "localhost"
+    DB_PORT: int = 5432
+    DB_NAME: str = "voice_agent"
+    DB_USER: str = "voice_agent"
+    DB_PASSWORD: str = "voice_agent"
+    
+    # Redis
+    REDIS_URL: Optional[str] = None
+    REDIS_HOST: str = "localhost"
+    REDIS_PORT: int = 6379
+    REDIS_DB: int = 0
+    REDIS_PASSWORD: Optional[str] = None
+    
+    # LiveKit
+    LIVEKIT_URL: str = ""
+    LIVEKIT_API_KEY: str = ""
+    LIVEKIT_API_SECRET: str = ""
+    SIP_TRUNK_ID: Optional[str] = None
+    
+    # OpenAI
+    OPENAI_API_KEY: str = ""
+    
+    # Pinecone (RAG)
+    PINECONE_API_KEY: str = ""
+    PINECONE_INDEX_NAME: str = "voice-agent-kb"
+    PINECONE_CLOUD: str = "aws"
+    PINECONE_REGION: str = "us-east-1"
+    
+    # RAG Configuration
+    RAG_CHUNK_SIZE: int = 1000
+    RAG_CHUNK_OVERLAP: int = 200
+    RAG_MIN_SCORE: float = 0.7
+    
+    # Call Transfer
+    TRANSFER_PHONE_NUMBER: Optional[str] = None
+    
+    # Organization
+    ORG_NAME: str = "Business Support"
+    CALLBACK_NUMBER: Optional[str] = None
+    TENANT_ID: str = "default"
+    
+    # Retry Policy Defaults
+    DEFAULT_MAX_ATTEMPTS: int = 3
+    DEFAULT_RETRY_INTERVAL_MINUTES: int = 60
+    DEFAULT_TIMEBOX_HOURS: int = 48
+    
+    @property
+    def database_url(self) -> str:
+        """Get database URL, building from components if not set"""
+        if self.DATABASE_URL:
+            return self.DATABASE_URL
+        return f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+    
+    class Config:
+        env_file = ".env"
+        case_sensitive = True
+
+
+# Global settings instance
+_settings: Optional[Settings] = None
+
+
+def get_settings() -> Settings:
+    """Get or create global settings instance"""
+    global _settings
+    if _settings is None:
+        _settings = Settings()
+    return _settings
+
+
+def reload_settings() -> Settings:
+    """Reload settings from environment"""
+    global _settings
+    _settings = Settings()
+    return _settings
