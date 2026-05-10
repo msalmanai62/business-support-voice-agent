@@ -2,6 +2,13 @@
 Knowledge Base Router - Endpoints for document management and querying
 """
 
+import sys
+import os
+parent_dir = os.getcwd()
+pkg = f"{parent_dir}/voice_agent"
+if pkg not in sys.path:
+    sys.path.insert(0, pkg)
+
 import logging
 from pathlib import Path
 from typing import List, Optional
@@ -10,7 +17,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy import desc
 
-from api.schemas import (
+from app.api.schemas import (
     AddDocumentRequest,
     AddDocumentResponse,
     QueryKnowledgeBaseRequest,
@@ -20,11 +27,11 @@ from api.schemas import (
     KnowledgeDocumentFilter,
     KnowledgeDocumentListResponse,
 )
-from api.dependencies import get_db_operations
+from app.api.dependencies import get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.models import KnowledgeDocument as KnowledgeDocumentModel
 from voice_agent.rag import ingest_documents, query_knowledge_base, delete_document_from_kb
-from config.settings import get_settings
+from app.config.settings import get_settings
 
 logger = logging.getLogger(__name__)
 

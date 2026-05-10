@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-from voice_agent.models import DocumentType
+from models import DocumentType
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +166,7 @@ async def ingest_documents(
     Returns:
         Dictionary with ingestion results
     """
-    from voice_agent.db_operations import VoiceAgentDB
+    from db_operations import VoiceAgentDB
     
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,

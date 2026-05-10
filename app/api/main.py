@@ -3,6 +3,14 @@ FastAPI Application for Voice Agent Management API
 Provides endpoints for call management, logs, DNC list, and knowledge base operations.
 """
 
+import sys
+import os
+parent_dir = os.getcwd()
+pkg = f"{parent_dir}/voice_agent"
+if pkg not in sys.path:
+    sys.path.insert(0, pkg)
+
+
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -11,9 +19,9 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from config.settings import get_settings
+from app.config.settings import get_settings
 from voice_agent.database import init_database, engine
-from api.routers import calls, logs, dnc, knowledge_base, system
+from app.api.routers import calls, logs, dnc, knowledge_base, system
 
 # Configure logging
 logging.basicConfig(

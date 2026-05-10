@@ -7,15 +7,15 @@ from typing import Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from api.schemas import (
+from app.api.schemas import (
     SystemConfigRequest,
     SystemConfigResponse,
     KillSwitchStatus,
 )
-from api.dependencies import get_db_operations
+from app.api.dependencies import get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
-from voice_agent.utils.redis_client import check_kill_switch, toggle_kill_switch
-from config.settings import get_settings, Settings
+from voice_agent.redis_client import check_kill_switch, toggle_kill_switch
+from app.config.settings import get_settings, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +314,7 @@ async def get_detailed_health() -> Dict[str, Any]:
     # Check LiveKit
     try:
         from livekit import api
-        from config.settings import get_settings
+        from app.config.settings import get_settings
         
         settings = get_settings()
         if settings.LIVEKIT_URL and settings.LIVEKIT_API_KEY:

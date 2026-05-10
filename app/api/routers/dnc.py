@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import desc
 
-from api.schemas import (
+from app.api.schemas import (
     DNCListEntryResponse,
     DNCListFilter,
     DNCListResponse,
@@ -16,7 +16,7 @@ from api.schemas import (
     RemoveFromDNCRequest,
     DNCOperationResponse,
 )
-from api.dependencies import get_db_operations
+from app.api.dependencies import get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.models import DNCList as DNCListModel
 

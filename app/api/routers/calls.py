@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status, Background
 from sqlalchemy import desc, and_, or_
 from sqlalchemy.orm import Session
 
-from api.schemas import (
+from app.api.schemas import (
     OutboundCallRequest,
     OutboundCallResponse,
     CallSessionResponse,
@@ -23,10 +23,11 @@ from api.schemas import (
     CallStatus,
     Disposition,
 )
-from api.dependencies import get_sync_db, get_db_operations
+from app.api.dependencies import get_sync_db, get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.models import CallSession as CallSessionModel, CallDirection as ModelCallDirection
-from voice_agent.utils.redis_client import check_kill_switch
+from voice_agent.redis_client import check_kill_switch
+from scripts.outbound_call import initiate_outbound_call_async
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +74,8 @@ async def make_outbound_call(
                 error="Phone number is on Do Not Call list"
             )
         
-        # Initiate the call
-        result = initiate_outbound_call(
+        # Initiate the call (async)
+        result = await initiate_outbound_call_async(
             phone_number=request.contact.phone_e164,
             contact_name=request.contact.name,
             context=request.context,

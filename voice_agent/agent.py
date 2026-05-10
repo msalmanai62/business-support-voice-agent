@@ -26,9 +26,9 @@ from livekit.plugins import silero
 from livekit.agents.beta.tools import EndCallTool
 from livekit.plugins.turn_detector.english import EnglishModel
 
-from voice_agent.models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, Disposition
-from voice_agent.db_operations import VoiceAgentDB
-from voice_agent.utils.redis_client import check_kill_switch
+from models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, Disposition
+from db_operations import VoiceAgentDB
+from redis_client import check_kill_switch
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +222,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             instructions="Say exactly one short sentence: 'Let me look that up for you.' — then stop speaking."
         )
 
-        from voice_agent.tools.rag_query import rag_query_tool
+        from rag_query import rag_query_tool
         result = await rag_query_tool(
             query=query,
             tenant_id=self.tenant_id,
@@ -514,7 +514,7 @@ async def business_support_agent(ctx: agents.JobContext):
         if isinstance(metadata, str):
             metadata = json.loads(metadata) if metadata.strip() else {}
         if not metadata:
-            from voice_agent.models import ContactInfo, CallPolicy
+            from models import ContactInfo, CallPolicy
             metadata = {
                 "contact": ContactInfo(phone_e164="+1234567890", name="Test User").model_dump(),
                 "policy": CallPolicy().model_dump(),
@@ -524,7 +524,7 @@ async def business_support_agent(ctx: agents.JobContext):
         logger.info(f"Processing voice trigger: {voice_trigger.correlation_id}")
     except Exception as e:
         logger.warning(f"Failed to parse voice trigger: {e}. Falling back to console defaults.")
-        from voice_agent.models import ContactInfo, CallPolicy
+        from models import ContactInfo, CallPolicy
         voice_trigger = VoiceTrigger(
             contact=ContactInfo(phone_e164="+1234567890", name="Test User"),
             policy=CallPolicy(),

@@ -10,12 +10,12 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import desc, and_
 
-from api.schemas import (
+from app.api.schemas import (
     AuditLogResponse,
     AuditLogListResponse,
     AuditLogFilter,
 )
-from api.dependencies import get_db_operations
+from app.api.dependencies import get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.models import AuditLog as AuditLogModel
 

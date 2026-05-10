@@ -4,6 +4,14 @@ Outbound Call Script
 Initiates outbound calls directly without SQS/Lambda
 """
 
+import sys
+import os
+parent_dir = os.getcwd()
+pkg = f"{parent_dir}/voice_agent"
+if pkg not in sys.path:
+    sys.path.insert(0, pkg)
+
+
 import asyncio
 import json, random, string
 import logging
@@ -15,16 +23,13 @@ from typing import Optional, Dict, Any
 import pytz
 from dotenv import load_dotenv
 
-# Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from voice_agent.models import (
     VoiceTrigger, ContactInfo, CallPolicy, 
     CallDirection, CallStatus, Disposition
 )
 from voice_agent.db_operations import VoiceAgentDB
-from voice_agent.utils.redis_client import check_kill_switch
-from voice_agent.utils.call_policy import validate_call_window, should_make_call
+from voice_agent.redis_client import check_kill_switch
+from voice_agent.call_policy import validate_call_window, should_make_call
 
 # Setup logging
 logging.basicConfig(
@@ -117,7 +122,7 @@ async def dispatch_agent_job(trigger: VoiceTrigger, room_name: str) -> Optional[
         return None
 
 
-def initiate_outbound_call(
+async def initiate_outbound_call_async(
     phone_number: str,
     contact_name: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
@@ -183,7 +188,7 @@ def initiate_outbound_call(
             with VoiceAgentDB() as db:
                 session = db.create_call_session(
                     correlation_id=trigger.correlation_id,
-                    direction=CallDirection.OUTBOUND,
+                    direction=CallDirection.OUTBOUND.value,
                     phone_e164=phone_number,
                     contact_name=contact_name,
                     sip_trunk_id=trigger.sip_trunk_id,
@@ -211,7 +216,7 @@ def initiate_outbound_call(
         with VoiceAgentDB() as db:
             session = db.create_call_session(
                 correlation_id=trigger.correlation_id,
-                direction=CallDirection.OUTBOUND,
+                direction=CallDirection.OUTBOUND.value,
                 phone_e164=phone_number,
                 contact_name=contact_name,
                 sip_trunk_id=trigger.sip_trunk_id,
@@ -241,7 +246,7 @@ def initiate_outbound_call(
 
     # Dispatch agent job
     try:
-        job_id = asyncio.run(dispatch_agent_job(trigger, room_name))
+        job_id = await dispatch_agent_job(trigger, room_name)
         
         if job_id:
             logger.info(f"Call initiated successfully: {trigger.correlation_id}")
@@ -272,6 +277,7 @@ def initiate_outbound_call(
             
             return {
                 "success": False,
+                "status": "failed",
                 "error": "Failed to dispatch agent job",
                 "correlation_id": trigger.correlation_id
             }
@@ -288,9 +294,22 @@ def initiate_outbound_call(
         
         return {
             "success": False,
+            "status": "error",
             "error": str(e),
             "correlation_id": trigger.correlation_id
         }
+
+
+def initiate_outbound_call(*args, **kwargs):
+    """Synchronous wrapper for CLI and non-async contexts"""
+    try:
+        # Try to get running loop - if we're in async context, this will fail
+        loop = asyncio.get_running_loop()
+        # We're in async context but called synchronously - raise error
+        raise RuntimeError("Use initiate_outbound_call_async() in async contexts")
+    except RuntimeError:
+        # No running loop - safe to use asyncio.run()
+        return asyncio.run(initiate_outbound_call_async(*args, **kwargs))
 
 
 def main():

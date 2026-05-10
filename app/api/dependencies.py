@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from voice_agent.database import SessionLocal, get_database_url
 from voice_agent.db_operations import VoiceAgentDB
-from config.settings import get_settings
+from app.config.settings import get_settings
 
 logger = logging.getLogger(__name__)
 

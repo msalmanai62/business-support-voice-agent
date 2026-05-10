@@ -43,9 +43,9 @@ def find_calls_to_retry(hours_lookback: int = 48) -> list:
         # This is a simplified query - in production, you might want more sophisticated logic
         calls = db.session.query(db.session.query().select_from(db.session.query().column('call_sessions').c).filter(
             db.session.query().column('created_at') >= cutoff,
-            db.session.query().column('direction') == CallDirection.OUTBOUND,
+            db.session.query().column('direction') == CallDirection.OUTBOUND.value,
             db.session.query().column('status').in_([CallStatus.FAILED, CallStatus.NO_ANSWER])
-        ).all()
+        ).all())
         
         return calls if calls else []
 

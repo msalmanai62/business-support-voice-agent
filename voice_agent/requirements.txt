@@ -24,10 +24,12 @@ sqlalchemy
 redis
 
 # RAG / Vector Store dependencies
-langchain-google-genai
-langchain-text-splitters
-langchain-community
-langchain-pinecone
+langchain-core>=0.3.0,<0.4.0
+langchain>=0.3.0,<0.4.0
+langchain-google-genai>=2.0.0,<3.0.0
+langchain-text-splitters>=0.3.0,<0.4.0
+langchain-community>=0.3.0,<0.4.0
+langchain-pinecone>=0.2.0,<0.3.0
 pinecone>=5.0,<6.0
 
 # Document processing
