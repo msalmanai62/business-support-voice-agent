@@ -100,7 +100,11 @@ class VoiceAgentDB:
         return self.session.query(CallSession).filter(
             CallSession.correlation_id == correlation_id
         ).first()
-    
+
+    def get_call_by_correlation_id(self, correlation_id: str) -> Optional[CallSession]:
+        """Alias for get_call_session - used by API and agent"""
+        return self.get_call_session(correlation_id)
+
     def get_call_session_by_id(self, session_id: UUID) -> Optional[CallSession]:
         """Get call session by ID"""
         return self.session.query(CallSession).filter(
@@ -132,6 +136,42 @@ class VoiceAgentDB:
         self.session.flush()
         logger.info(f"Updated call {correlation_id} status to {status.value}")
         return True
+    
+    def increment_attempt(self, correlation_id: str) -> bool:
+        """Increment the attempt counter for a call session"""
+        session = self.get_call_session(correlation_id)
+        if not session:
+            logger.warning(f"Call session not found: {correlation_id}")
+            return False
+        
+        session.attempt_number += 1
+        session.last_attempt_at = datetime.now(timezone.utc)
+        self.session.flush()
+        logger.info(f"Incremented attempt for {correlation_id} to {session.attempt_number}")
+        return True
+    
+    def get_calls_for_retry(
+        self,
+        limit: int = 10,
+        dispositions: Optional[List[Disposition]] = None
+    ) -> List[CallSession]:
+        """Get calls that are eligible for retry"""
+        if dispositions is None:
+            dispositions = [
+                Disposition.NO_ANSWER,
+                Disposition.CALL_FAILED,
+                Disposition.NO_RESPONSE
+            ]
+        
+        query = self.session.query(CallSession).filter(
+            and_(
+                CallSession.disposition.in_([d.value for d in dispositions]),
+                CallSession.attempt_number < CallSession.max_attempts,
+                CallSession.status == CallStatus.COMPLETED
+            )
+        ).order_by(desc(CallSession.last_attempt_at))
+        
+        return query.limit(limit).all()
     
     def complete_call(
         self,
@@ -321,6 +361,11 @@ class VoiceAgentDB:
     
     def is_phone_on_dnc_list(self, phone_e164: str) -> bool:
         """Check if phone number is on Do Not Call list"""
+        entry = self.check_dnc_list(phone_e164)
+        return entry is not None
+    
+    def check_dnc_list(self, phone_e164: str) -> Optional[DNCList]:
+        """Check DNC list and return the entry if found"""
         entry = self.session.query(DNCList).filter(
             DNCList.phone_e164 == phone_e164
         ).first()
@@ -328,30 +373,25 @@ class VoiceAgentDB:
         if entry:
             logger.info(f"Phone {phone_e164} is on DNC list")
         
-        return entry is not None
+        return entry
     
     def add_to_dnc_list(
         self,
         phone_e164: str,
         reason: str = "User request",
         source: str = "user_request"
-    ) -> bool:
-        """Add phone number to Do Not Call list"""
-        try:
-            entry = DNCList(
-                phone_e164=phone_e164,
-                reason=reason,
-                source=source
-            )
-            self.session.add(entry)
-            self.session.flush()
-            
-            logger.info(f"Added {phone_e164} to DNC list: {reason}")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to add to DNC list: {e}")
-            return False
+    ) -> DNCList:
+        """Add phone number to Do Not Call list and return the entry"""
+        entry = DNCList(
+            phone_e164=phone_e164,
+            reason=reason,
+            source=source
+        )
+        self.session.add(entry)
+        self.session.flush()
+        
+        logger.info(f"Added {phone_e164} to DNC list: {reason}")
+        return entry
     
     def remove_from_dnc_list(self, phone_e164: str) -> bool:
         """Remove phone number from DNC list"""
@@ -375,24 +415,19 @@ class VoiceAgentDB:
         correlation_id: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         call_session_id: Optional[UUID] = None
-    ) -> bool:
-        """Log an audit event"""
-        try:
-            log = AuditLog(
-                event_type=event_type,
-                correlation_id=correlation_id,
-                details=details or {},
-                call_session_id=call_session_id
-            )
-            self.session.add(log)
-            self.session.flush()
-            
-            logger.info(f"Audit event: {event_type} for {correlation_id}")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to log audit event: {e}")
-            return False
+    ) -> AuditLog:
+        """Log an audit event and return the audit log entry"""
+        log = AuditLog(
+            event_type=event_type,
+            correlation_id=correlation_id,
+            details=details or {},
+            call_session_id=call_session_id
+        )
+        self.session.add(log)
+        self.session.flush()
+        
+        logger.info(f"Audit event: {event_type} for {correlation_id}")
+        return log
     
     def get_audit_logs(
         self,
@@ -410,6 +445,10 @@ class VoiceAgentDB:
             query = query.filter(AuditLog.event_type == event_type)
         
         return query.order_by(desc(AuditLog.created_at)).limit(limit).all()
+    
+    def get_audit_logs_by_correlation(self, correlation_id: str) -> List[AuditLog]:
+        """Get audit logs by correlation ID (convenience method)"""
+        return self.get_audit_logs(correlation_id=correlation_id)
     
     # ============== RAG Operations ==============
     
@@ -436,6 +475,15 @@ class VoiceAgentDB:
         self.session.flush()
         
         return rag_query
+    
+    def get_rag_queries_by_session(
+        self,
+        call_session_id: UUID
+    ) -> List[RAGQuery]:
+        """Get RAG queries for a specific call session"""
+        return self.session.query(RAGQuery).filter(
+            RAGQuery.call_session_id == call_session_id
+        ).order_by(desc(RAGQuery.created_at)).all()
     
     def add_knowledge_document(
         self,
@@ -489,13 +537,54 @@ class VoiceAgentDB:
         self.session.flush()
         return db_chunks
     
+    def get_knowledge_document_with_chunks(
+        self,
+        document_id: UUID
+    ) -> Optional[KnowledgeDocument]:
+        """Get knowledge document with all chunks loaded"""
+        from sqlalchemy.orm import joinedload
+        return self.session.query(KnowledgeDocument).options(
+            joinedload(KnowledgeDocument.chunks)
+        ).filter(KnowledgeDocument.id == document_id).first()
+    
+    def list_knowledge_documents(
+        self,
+        source_tag: Optional[str] = None,
+        limit: int = 100
+    ) -> List[KnowledgeDocument]:
+        """List knowledge documents with optional filter"""
+        query = self.session.query(KnowledgeDocument)
+        
+        if source_tag:
+            query = query.filter(KnowledgeDocument.source_tag == source_tag)
+        
+        return query.order_by(desc(KnowledgeDocument.created_at)).limit(limit).all()
+    
+    def delete_knowledge_document(self, document_id: UUID) -> bool:
+        """Delete a knowledge document and its chunks"""
+        doc = self.session.query(KnowledgeDocument).filter(
+            KnowledgeDocument.id == document_id
+        ).first()
+        
+        if doc:
+            self.session.delete(doc)
+            self.session.flush()
+            logger.info(f"Deleted knowledge document: {document_id}")
+            return True
+        
+        return False
+    
     # ============== System Config ==============
     
-    def get_config(self, key: str, default: Any = None) -> Any:
-        """Get system configuration value"""
-        config = self.session.query(SystemConfig).filter(
+    def get_config(self, key: str, default: Any = None) -> Optional[SystemConfig]:
+        """Get system configuration record"""
+        return self.session.query(SystemConfig).filter(
             SystemConfig.key == key
         ).first()
+    
+    def get_config_value(self, key: str, default: Any = None) -> Any:
+        """Get system configuration value"""
+        config = self.get_config(key)
         
         if not config:
             return default
@@ -508,35 +597,30 @@ class VoiceAgentDB:
         value: Any = None,
         value_json: Any = None,
         description: Optional[str] = None
-    ) -> bool:
-        """Set system configuration"""
-        try:
-            config = self.session.query(SystemConfig).filter(
-                SystemConfig.key == key
-            ).first()
-            
-            if config:
-                if value is not None:
-                    config.value = value
-                if value_json is not None:
-                    config.value_json = value_json
-                if description:
-                    config.description = description
-            else:
-                config = SystemConfig(
-                    key=key,
-                    value=value,
-                    value_json=value_json,
-                    description=description
-                )
-                self.session.add(config)
-            
-            self.session.flush()
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to set config {key}: {e}")
-            return False
+    ) -> SystemConfig:
+        """Set system configuration and return the config record"""
+        config = self.session.query(SystemConfig).filter(
+            SystemConfig.key == key
+        ).first()
+        
+        if config:
+            if value is not None:
+                config.value = value
+            if value_json is not None:
+                config.value_json = value_json
+            if description:
+                config.description = description
+        else:
+            config = SystemConfig(
+                key=key,
+                value=value,
+                value_json=value_json,
+                description=description
+            )
+            self.session.add(config)
+        
+        self.session.flush()
+        return config
 
 
 # Convenience function for quick operations

@@ -1,4 +1,10 @@
 # Business Support Voice Agent Requirements
+
+# FastAPI API Framework
+fastapi
+uvicorn[standard]
+python-multipart
+
 # Core LiveKit dependencies
 livekit-agents~=1.4
 livekit-api
@@ -10,6 +16,7 @@ livekit-plugins-turn_detector
 
 # Database dependencies
 psycopg2-binary
+asyncpg
 alembic
 sqlalchemy
 
@@ -17,11 +24,11 @@ sqlalchemy
 redis
 
 # RAG / Vector Store dependencies
-langchain-openai
+langchain-google-genai
 langchain-text-splitters
 langchain-community
 langchain-pinecone
-pinecone-client
+pinecone>=5.0,<6.0
 
 # Document processing
 pypdf

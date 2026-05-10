@@ -73,9 +73,9 @@ class CallSession(Base):
     correlation_id = Column(String(255), unique=True, nullable=False, index=True)
     
     # Call metadata
-    direction = Column(SQLEnum(CallDirection), nullable=False)
-    status = Column(SQLEnum(CallStatus), default=CallStatus.INITIATED)
-    disposition = Column(SQLEnum(Disposition), nullable=True)
+    direction = Column(SQLEnum(CallDirection, values_callable=lambda e: [m.value for m in e]), nullable=False)
+    status = Column(SQLEnum(CallStatus, values_callable=lambda e: [m.value for m in e]), default=CallStatus.INITIATED)
+    disposition = Column(SQLEnum(Disposition, values_callable=lambda e: [m.value for m in e]), nullable=True)
     
     # Contact information
     phone_e164 = Column(String(50), nullable=False, index=True)
@@ -180,7 +180,7 @@ class KnowledgeDocument(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     source = Column(String(1024), nullable=False)  # File path or URL
     source_tag = Column(String(255), nullable=False, index=True)  # e.g., 'support_docs', 'faq'
-    document_type = Column(SQLEnum(DocumentType), nullable=False)
+    document_type = Column(SQLEnum(DocumentType, values_callable=lambda e: [m.value for m in e]), nullable=False)
     
     # Content hash for deduplication
     content_hash = Column(String(64), nullable=True)
@@ -297,18 +297,20 @@ class VoiceTrigger(BaseModel):
     sip_trunk_id: Optional[str] = None
     attempt_number: int = 1
     context: Dict[str, Any] = Field(default_factory=dict)
+    correlation_id: str = Field(default="", description="Unique call identifier")
+
+    def model_post_init(self, __context: Any) -> None:
+        """Generate correlation_id once after initialization if not provided"""
+        if not self.correlation_id:
+            from datetime import datetime, timezone
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+            phone_clean = self.contact.phone_e164.replace('+', '') if self.contact.phone_e164 else 'unknown'
+            self.correlation_id = f"call-{phone_clean}-{ts}"
 
     @property
     def is_outbound(self) -> bool:
         """Determine if this is an outbound call based on phone and trunk"""
         return bool(self.contact.phone_e164 and self.sip_trunk_id)
-
-    @property
-    def correlation_id(self) -> str:
-        """Generate correlation_id from phone and timestamp"""
-        from datetime import datetime, timezone
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-        return f"call-{self.contact.phone_e164.replace('+', '')}-{ts}"
 
     class Config:
         json_encoders = {

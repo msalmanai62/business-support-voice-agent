@@ -56,10 +56,13 @@ async def transfer_call(
         logger.info(f"Transferring call from room {room_name} to {config.destination_number}")
         
         # Transfer the SIP participant
+        # Format transfer_to as tel: URI as required by LiveKit
+        transfer_to_uri = f"tel:{config.destination_number}"
+        
         transfer_request = api.TransferSIPParticipantRequest(
             room_name=room_name,
             participant_identity=ctx.room.name,  # The phone number participant
-            transfer_to=config.destination_number,
+            transfer_to=transfer_to_uri,
             # Optional: play dial tone or message
             play_dialtone=True,
         )

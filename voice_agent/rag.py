@@ -10,12 +10,15 @@ from functools import lru_cache
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 
-from langchain_openai import OpenAIEmbeddings
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_core.documents import Document
-from langchain_pinecone import PineconeVectorStore
+from langchain_pinecone.vectorstores import Pinecone as PineconeVectorStore
 from pinecone import Pinecone, ServerlessSpec
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
 
 from voice_agent.models import DocumentType
 
@@ -28,7 +31,7 @@ PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY", "")
 PINECONE_INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "voice-agent-kb")
 PINECONE_CLOUD = os.environ.get("PINECONE_CLOUD", "aws")
 PINECONE_REGION = os.environ.get("PINECONE_REGION", "us-east-1")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
 
 
 def get_pinecone_client() -> Pinecone:
@@ -39,18 +42,38 @@ def get_pinecone_client() -> Pinecone:
 
 
 def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
-    """Ensure the Pinecone index exists"""
+    """Ensure the Pinecone index exists with correct dimension"""
+    target_dimension = 3072  # Gemini embedding-001 full dimension
+    
     try:
-        pc.describe_index(index_name)
-        logger.info(f"Pinecone index '{index_name}' exists")
-    except Exception:
-        logger.info(f"Creating Pinecone index: {index_name}")
-        pc.create_index(
-            name=index_name,
-            dimension=1536,  # OpenAI text-embedding-3-small
-            metric="cosine",
-            spec=ServerlessSpec(cloud=PINECONE_CLOUD, region=PINECONE_REGION)
-        )
+        index_info = pc.describe_index(index_name)
+        current_dimension = index_info.dimension
+        
+        if current_dimension != target_dimension:
+            logger.warning(
+                f"Index '{index_name}' has dimension {current_dimension}, "
+                f"but need {target_dimension} for Gemini embeddings. "
+                f"Deleting and recreating index..."
+            )
+            pc.delete_index(index_name)
+            # Wait a moment for deletion
+            import time
+            time.sleep(2)
+            raise Exception("Index deleted for recreation")
+        
+        logger.info(f"Pinecone index '{index_name}' exists with correct dimension")
+        
+    except Exception as e:
+        if "not found" in str(e).lower() or "Index deleted" in str(e):
+            logger.info(f"Creating Pinecone index: {index_name} with dimension {target_dimension}")
+            pc.create_index(
+                name=index_name,
+                dimension=target_dimension,
+                metric="cosine",
+                spec=ServerlessSpec(cloud=PINECONE_CLOUD, region=PINECONE_REGION)
+            )
+        else:
+            raise
 
 
 def _build_namespace(tenant_id: str, source_tag: Optional[str] = None) -> str:
@@ -70,12 +93,16 @@ def get_vector_store(tenant_id: str, source_tag: Optional[str] = None) -> Pineco
     ensure_index_exists(pc, PINECONE_INDEX_NAME)
     
     index = pc.Index(PINECONE_INDEX_NAME)
-    embeddings = OpenAIEmbeddings(
-        api_key=OPENAI_API_KEY,
-        model="text-embedding-3-small"
+    embeddings = GoogleGenerativeAIEmbeddings(
+        google_api_key=GOOGLE_API_KEY,
+        model="models/gemini-embedding-001",
+        # Truncate to 768 dimensions to match existing index
+        # Gemini embedding-001 outputs 3072 by default
+        # Remove this if you recreate index with dimension=3072
+        task_type="SEMANTIC_SIMILARITY"
     )
     
-    namespace = _build_namespace(tenant_id, source_tag)
+    namespace = _build_namespace(tenant_id, "codingtron")
     
     vector_store = PineconeVectorStore(
         embedding=embeddings,
@@ -193,7 +220,7 @@ async def ingest_documents(
                 document_type=doc_type,
                 content_hash=content_hash,
                 title=Path(src).name,
-                document_metadata=doc_metadata
+                metadata=doc_metadata
             )
             
             # Prepare chunks for vector store
@@ -350,3 +377,51 @@ def list_namespaces(tenant_id: str) -> List[str]:
     except Exception as e:
         logger.error(f"[KB List] Failed to list namespaces: {e}")
         return []
+
+
+if __name__ == "__main__":
+    import asyncio
+
+    ## Example 1: Ingest documents
+    print("=" * 50)
+    print("EXAMPLE 1: Ingesting documents")
+    print("=" * 50)
+    
+    # result = asyncio.run(ingest_documents(
+    #     tenant_id='default',
+    #     sources=['codingtron.txt'],
+    #     source_tag='codingtron'
+    # ))
+    # print(f"Ingestion result: {result}")
+
+    # Test listing namespaces
+    print("\n" + "=" * 50)
+    print("Listing namespaces")
+    print("=" * 50)
+    namespaces = list_namespaces("default")
+    print("Available namespaces:", namespaces)
+    
+    ## Example 2: Query knowledge base
+    print("\n" + "=" * 50)
+    print("EXAMPLE 2: Querying knowledge base")
+    print("=" * 50)
+    
+    async def query_example():
+        query = "What services does CodingTron provide?"
+        print(f"Query: {query}")
+        
+        results = await query_knowledge_base(
+            tenant_id='default',
+            query=query,
+            k=3,
+            source_tag='codingtron'
+        )
+        
+        print(f"\nFound {len(results)} results:")
+        for i, result in enumerate(results, 1):
+            print(f"\n--- Result {i} (Score: {result['score']:.3f}) ---")
+            print(f"Source: {result['source']}")
+            print(f"Content: {result['content'][:200]}...")
+    
+    asyncio.run(query_example())
+

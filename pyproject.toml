@@ -5,6 +5,11 @@ description = "Business Support Voice Agent - AI-powered voice assistant with RA
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    # FastAPI API Framework
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+    
     # Core LiveKit dependencies
     "livekit-agents[google]~=1.4",
     "livekit-api",
@@ -20,21 +25,22 @@ dependencies = [
     "certifi",
     "urllib3",
     "pytest",
-    "pytest-asyncio",
+    # Database dependencies
     "psycopg2-binary",
+    "asyncpg",
     "alembic",
     "sqlalchemy",
     "redis",
-    "langchain-openai",
+    "langchain-google-genai",
     "langchain-text-splitters",
     "langchain-community",
     "langchain-pinecone",
-    "pinecone-client",
     "pypdf",
     "python-dotenv",
     "pydantic",
     "requests",
     "python-dateutil",
+    "pinecone>=5.0,<6.0",
 ]
 
 [build-system]

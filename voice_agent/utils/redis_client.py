@@ -113,8 +113,13 @@ class RedisClient:
             True if agent should be disabled, False if allowed to run
         """
         if not self.is_enabled:
+            # Check environment variable fallback
+            env_kill = os.environ.get("KILL_SWITCH", "").lower()
+            if env_kill in ("true", "1", "enabled", "yes", "on"):
+                logger.warning("Kill switch ENABLED via environment variable (agent disabled)")
+                return True
             # Default to enabled (not killed) if Redis unavailable
-            logger.warning("Redis unavailable, kill switch defaulting to OFF (agent enabled)")
+            logger.debug("Redis unavailable, kill switch defaulting to OFF (agent enabled)")
             return False
         
         try:
@@ -198,3 +203,25 @@ def check_kill_switch(key: str = "voice_agent:kill_switch") -> bool:
     """Convenience function to check kill switch"""
     client = get_redis_client()
     return client.check_kill_switch(key)
+
+
+def toggle_kill_switch(enabled: bool, key: str = "voice_agent:kill_switch") -> bool:
+    """
+    Toggle the kill switch on or off.
+    
+    Args:
+        enabled: True to enable kill switch (disable agent), False to disable kill switch (enable agent)
+        key: Redis key for the kill switch
+        
+    Returns:
+        True if successful, False otherwise
+    """
+    client = get_redis_client()
+    
+    if not client.is_enabled:
+        # Fallback: set environment variable for this process
+        os.environ["KILL_SWITCH"] = "true" if enabled else "false"
+        logger.warning(f"Redis unavailable, using env fallback. Kill switch set to: {enabled}")
+        return True
+    
+    return client.set_kill_switch(enabled, key)

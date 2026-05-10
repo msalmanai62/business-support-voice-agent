@@ -5,7 +5,7 @@ Initiates outbound calls directly without SQS/Lambda
 """
 
 import asyncio
-import json
+import json, random, string
 import logging
 import os
 import sys
@@ -33,13 +33,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+load_dotenv(override=True)
 
 # LiveKit configuration
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
-SIP_TRUNK_ID = os.environ.get("SIP_TRUNK_ID", "")
+SIP_TRUNK_ID = os.environ.get("OUTBOUND_TRUNK_ID", "")
 
 
 def generate_room_name() -> str:
@@ -206,6 +206,7 @@ def initiate_outbound_call(
             }
     
     # Create call session
+    room_name = generate_room_name()
     try:
         with VoiceAgentDB() as db:
             session = db.create_call_session(
@@ -218,9 +219,9 @@ def initiate_outbound_call(
                 call_window_end=call_window_end,
                 timezone=timezone,
                 context=context,
-                room_name=generate_room_name()
+                room_name=room_name
             )
-            
+
             db.log_audit_event(
                 event_type="CALL_INITIATED",
                 correlation_id=trigger.correlation_id,
@@ -237,10 +238,10 @@ def initiate_outbound_call(
             "error": f"Database error: {str(e)}",
             "correlation_id": trigger.correlation_id
         }
-    
+
     # Dispatch agent job
     try:
-        job_id = asyncio.run(dispatch_agent_job(trigger, session.room_name))
+        job_id = asyncio.run(dispatch_agent_job(trigger, room_name))
         
         if job_id:
             logger.info(f"Call initiated successfully: {trigger.correlation_id}")
@@ -249,14 +250,14 @@ def initiate_outbound_call(
                 db.update_call_status(
                     correlation_id=trigger.correlation_id,
                     status=CallStatus.INITIATED,
-                    notes=f"Job ID: {job_id}, Room: {session.room_name}"
+                    notes=f"Job ID: {job_id}, Room: {room_name}"
                 )
             
             return {
                 "success": True,
                 "correlation_id": trigger.correlation_id,
                 "job_id": job_id,
-                "room_name": session.room_name,
+                "room_name": room_name,
                 "status": "initiated"
             }
         else:
