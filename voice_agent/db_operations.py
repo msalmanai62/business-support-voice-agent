@@ -12,12 +12,12 @@ from uuid import UUID
 from sqlalchemy import desc, and_, or_
 from sqlalchemy.orm import Session
 
-from models import (
+from voice_agent.models import (
     CallSession, AuditLog, DNCList, KnowledgeDocument, 
     KnowledgeChunk, RAGQuery, SystemConfig,
     CallStatus, Disposition, CallDirection
 )
-from database import get_db_session
+from voice_agent.database import get_db_session
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class VoiceAgentDB:
     @property
     def session(self) -> Session:
         if self._session is None:
-            from database import SessionLocal
+            from voice_agent.database import SessionLocal
             self._session = SessionLocal()
         return self._session
     

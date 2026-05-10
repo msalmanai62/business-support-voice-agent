@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import StaticPool
 
-from models import Base
+from voice_agent.models import Base
 
 
 # Database URL from environment or default

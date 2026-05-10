@@ -7,8 +7,8 @@ import logging
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 
-from rag import query_knowledge_base
-from db_operations import VoiceAgentDB
+from voice_agent.rag import query_knowledge_base
+from voice_agent.db_operations import VoiceAgentDB
 
 logger = logging.getLogger(__name__)
 

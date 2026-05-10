@@ -2,13 +2,6 @@
 Knowledge Base Router - Endpoints for document management and querying
 """
 
-import sys
-import os
-parent_dir = os.getcwd()
-pkg = f"{parent_dir}/voice_agent"
-if pkg not in sys.path:
-    sys.path.insert(0, pkg)
-
 import logging
 from pathlib import Path
 from typing import List, Optional

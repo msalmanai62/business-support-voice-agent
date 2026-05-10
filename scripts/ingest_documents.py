@@ -12,9 +12,6 @@ import sys
 from pathlib import Path
 from typing import List
 
-# Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from voice_agent.rag import ingest_documents
 from voice_agent.db_operations import VoiceAgentDB
 

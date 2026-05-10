@@ -4,13 +4,6 @@ Outbound Call Script
 Initiates outbound calls directly without SQS/Lambda
 """
 
-import sys
-import os
-parent_dir = os.getcwd()
-pkg = f"{parent_dir}/voice_agent"
-if pkg not in sys.path:
-    sys.path.insert(0, pkg)
-
 
 import asyncio
 import json, random, string
@@ -188,7 +181,7 @@ async def initiate_outbound_call_async(
             with VoiceAgentDB() as db:
                 session = db.create_call_session(
                     correlation_id=trigger.correlation_id,
-                    direction=CallDirection.OUTBOUND.value,
+                    direction=CallDirection.OUTBOUND,
                     phone_e164=phone_number,
                     contact_name=contact_name,
                     sip_trunk_id=trigger.sip_trunk_id,
@@ -216,7 +209,7 @@ async def initiate_outbound_call_async(
         with VoiceAgentDB() as db:
             session = db.create_call_session(
                 correlation_id=trigger.correlation_id,
-                direction=CallDirection.OUTBOUND.value,
+                direction=CallDirection.OUTBOUND,
                 phone_e164=phone_number,
                 contact_name=contact_name,
                 sip_trunk_id=trigger.sip_trunk_id,

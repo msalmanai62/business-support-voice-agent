@@ -26,9 +26,9 @@ from livekit.plugins import silero
 from livekit.agents.beta.tools import EndCallTool
 from livekit.plugins.turn_detector.english import EnglishModel
 
-from models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, Disposition
-from db_operations import VoiceAgentDB
-from redis_client import check_kill_switch
+from voice_agent.models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, Disposition
+from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.redis_client import check_kill_switch
 
 logger = logging.getLogger(__name__)
 

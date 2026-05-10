@@ -5,12 +5,6 @@ Tests all database operations to validate models and catch SQL errors
 before running the voice agent.
 """
 
-import sys
-import os
-
-# Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import logging
 from datetime import datetime, timezone
 from uuid import UUID
@@ -798,5 +792,6 @@ def run_all_tests():
 
 
 if __name__ == "__main__":
+    import sys
     exit_code = run_all_tests()
     sys.exit(exit_code)

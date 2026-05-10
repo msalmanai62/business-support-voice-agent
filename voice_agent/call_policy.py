@@ -115,7 +115,7 @@ def should_make_call(
 
 def get_retry_eligible_dispositions() -> list:
     """Get list of dispositions that should trigger a retry"""
-    from models import Disposition
+    from voice_agent.models import Disposition
     
     return [
         Disposition.NO_ANSWER,

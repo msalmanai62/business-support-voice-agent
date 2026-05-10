@@ -7,9 +7,6 @@ Creates all database tables
 import sys
 import os
 
-# Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from voice_agent.database import init_database, engine
 from voice_agent.models import Base
 
