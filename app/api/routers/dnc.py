@@ -1,23 +1,25 @@
 """
-DNC (Do Not Call) Router - Endpoints for managing the DNC list
+DNC (Do Not Call) Router - Endpoints for Do Not Call list management
 """
 
 import logging
-from typing import Optional
+from typing import List
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import desc
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, desc
 
 from app.api.schemas import (
+    DNCListResponse,
     DNCListEntryResponse,
     DNCListFilter,
-    DNCListResponse,
+    DNCOperationResponse,
     AddToDNCRequest,
     RemoveFromDNCRequest,
-    DNCOperationResponse,
 )
-from app.api.dependencies import get_db_operations
-from voice_agent.db_operations import VoiceAgentDB
+from app.api.dependencies import get_async_db_session
+from voice_agent.db_operations import DNCRepo
 from voice_agent.models import DNCList as DNCListModel
 
 logger = logging.getLogger(__name__)
@@ -28,30 +30,44 @@ router = APIRouter()
 @router.get("", response_model=DNCListResponse)
 async def list_dnc_entries(
     params: DNCListFilter = Depends(),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> DNCListResponse:
     """
     List all entries in the Do Not Call (DNC) list.
     
-    Supports filtering by phone number (partial match).
+    Supports filtering by:
+    - Phone number (partial match)
+    - Source
+    - Date range
+    
     Results are paginated and ordered by creation date (newest first).
     """
     try:
         # Build query
-        query = db.session.query(DNCListModel)
+        stmt = select(DNCListModel)
         
         # Apply filters
         if params.phone_filter:
-            query = query.filter(DNCListModel.phone_e164.contains(params.phone_filter))
+            stmt = stmt.where(DNCListModel.phone_e164.contains(params.phone_filter))
+        
+        if params.source_filter:
+            stmt = stmt.where(DNCListModel.source == params.source_filter)
+        
+        if params.date_from:
+            stmt = stmt.where(DNCListModel.created_at >= params.date_from)
+            
+        if params.date_to:
+            stmt = stmt.where(DNCListModel.created_at <= params.date_to)
         
         # Get total count
-        total = query.count()
+        count_stmt = select(func.count()).select_from(stmt.subquery())
+        total_result = await db.execute(count_stmt)
+        total = total_result.scalar()
         
         # Apply pagination and ordering
-        entries = query.order_by(desc(DNCListModel.created_at)) \
-                      .offset(params.offset) \
-                      .limit(params.limit) \
-                      .all()
+        stmt = stmt.order_by(desc(DNCListModel.created_at)).offset(params.offset).limit(params.limit)
+        result = await db.execute(stmt)
+        entries = result.scalars().all()
         
         # Convert to response models
         entry_responses = [DNCListEntryResponse.model_validate(entry) for entry in entries]
@@ -70,14 +86,12 @@ async def list_dnc_entries(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to list DNC entries: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/{phone_number}", response_model=DNCListEntryResponse)
 async def check_dnc_entry(
     phone_number: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> DNCListEntryResponse:
     """
     Check if a specific phone number is on the DNC list.
@@ -85,7 +99,7 @@ async def check_dnc_entry(
     Returns the DNC entry details if found, otherwise raises 404.
     """
     try:
-        entry = db.check_dnc_list(phone_number)
+        entry = await DNCRepo.check_dnc_list(session=db, phone_e164=phone_number)
         
         if not entry:
             raise HTTPException(
@@ -103,183 +117,148 @@ async def check_dnc_entry(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to check DNC entry: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("", response_model=DNCOperationResponse, status_code=status.HTTP_201_CREATED)
 async def add_to_dnc(
     request: AddToDNCRequest,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> DNCOperationResponse:
     """
     Add a phone number to the Do Not Call (DNC) list.
     
-    Once a number is on the DNC list, all outbound calls to that number
-    will be automatically blocked.
-    
-    If the number is already on the list, the existing entry is returned.
+    This endpoint:
+    - Validates the phone number format
+    - Checks if the number is already on the DNC list
+    - Adds the entry if not present
+    - Returns the created entry details
     """
     try:
-        # Check if already on DNC list
-        existing = db.check_dnc_list(request.phone_e164)
+        # Check if already exists
+        existing = await DNCRepo.check_dnc_list(session=db, phone_e164=request.phone_number)
         if existing:
             return DNCOperationResponse(
-                success=True,
-                message=f"Phone number {request.phone_e164} is already on the DNC list",
-                phone_e164=request.phone_e164
+                success=False,
+                message="Phone number is already on the DNC list",
+                phone_number=request.phone_number
             )
         
         # Add to DNC list
-        entry = db.add_to_dnc_list(
-            phone_e164=request.phone_e164,
+        entry = await DNCRepo.add_to_dnc_list(
+            session=db,
+            phone_e164=request.phone_number,
             reason=request.reason,
             source=request.source
         )
         
-        # Log the action
-        db.log_audit_event(
-            event_type="DNC_ADDED",
-            voice_trigger_id=None,
-            details={
-                "phone_e164": request.phone_e164,
-                "reason": request.reason,
-                "source": request.source
-            }
-        )
-        
-        db.session.commit()
-        
-        logger.info(f"Added {request.phone_e164} to DNC list: {request.reason}")
+        logger.info(f"Added {request.phone_number} to DNC list via API")
         
         return DNCOperationResponse(
             success=True,
-            message=f"Phone number {request.phone_e164} has been added to the DNC list",
-            phone_e164=request.phone_e164
+            message="Successfully added to DNC list",
+            phone_number=request.phone_number,
+            entry=DNCListEntryResponse.model_validate(entry)
         )
         
     except Exception as e:
-        logger.error(f"Error adding to DNC: {e}", exc_info=True)
+        logger.error(f"Error adding to DNC list: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to add to DNC list: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.delete("/{phone_number}", response_model=DNCOperationResponse)
 async def remove_from_dnc(
     phone_number: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> DNCOperationResponse:
     """
     Remove a phone number from the Do Not Call (DNC) list.
     
-    After removal, outbound calls to this number will be allowed again
-    (subject to other policy checks).
+    Returns success even if the number was not on the list (idempotent).
     """
     try:
-        # Check if number exists on DNC list
-        entry = db.check_dnc_list(phone_number)
-        if not entry:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Phone number {phone_number} is not on the DNC list"
-            )
+        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=phone_number)
         
-        # Remove from DNC list
-        success = db.remove_from_dnc_list(phone_number)
-        
-        if success:
-            # Log the action
-            db.log_audit_event(
-                event_type="DNC_REMOVED",
-                voice_trigger_id=None,
-                details={
-                    "phone_e164": phone_number,
-                    "previous_reason": entry.reason,
-                    "previous_source": entry.source
-                }
-            )
-            
-            db.session.commit()
-            
-            logger.info(f"Removed {phone_number} from DNC list")
-            
+        if removed:
+            logger.info(f"Removed {phone_number} from DNC list via API")
             return DNCOperationResponse(
                 success=True,
-                message=f"Phone number {phone_number} has been removed from the DNC list",
-                phone_e164=phone_number
+                message="Successfully removed from DNC list",
+                phone_number=phone_number
             )
         else:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to remove {phone_number} from DNC list"
+            return DNCOperationResponse(
+                success=False,
+                message="Phone number was not on the DNC list",
+                phone_number=phone_number
             )
         
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Error removing from DNC: {e}", exc_info=True)
+        logger.error(f"Error removing from DNC list: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to remove from DNC list: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("/remove", response_model=DNCOperationResponse)
 async def remove_from_dnc_body(
     request: RemoveFromDNCRequest,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> DNCOperationResponse:
     """
     Remove a phone number from the DNC list (POST alternative).
     
-    This endpoint provides the same functionality as DELETE /{phone_number}
-    but accepts the phone number in the request body, which may be more
-    convenient for some clients.
+    Some systems prefer POST for all write operations.
     """
-    return await remove_from_dnc(request.phone_e164, db)
+    try:
+        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=request.phone_number)
+        
+        if removed:
+            logger.info(f"Removed {request.phone_number} from DNC list via API")
+            return DNCOperationResponse(
+                success=True,
+                message="Successfully removed from DNC list",
+                phone_number=request.phone_number
+            )
+        else:
+            return DNCOperationResponse(
+                success=False,
+                message="Phone number was not on the DNC list",
+                phone_number=request.phone_number
+            )
+        
+    except Exception as e:
+        logger.error(f"Error removing from DNC list: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to remove from DNC list: {str(e)}"
+        )
 
 
 @router.get("/check/{phone_number}", response_model=dict)
 async def quick_check_dnc(
     phone_number: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> dict:
     """
     Quick check if a phone number is on the DNC list.
     
-    Returns a simple boolean response, useful for quick validation
-    before attempting to initiate a call.
+    Returns a simple JSON response with boolean result.
     """
     try:
-        is_blocked = db.is_phone_on_dnc_list(phone_number)
+        is_on_dnc = await DNCRepo.is_phone_on_dnc_list(session=db, phone_e164=phone_number)
         
-        if is_blocked:
-            entry = db.check_dnc_list(phone_number)
-            return {
-                "phone_e164": phone_number,
-                "is_blocked": True,
-                "reason": entry.reason if entry else None,
-                "added_at": entry.created_at.isoformat() if entry else None
-            }
-        else:
-            return {
-                "phone_e164": phone_number,
-                "is_blocked": False,
-                "reason": None,
-                "added_at": None
-            }
+        return {
+            "phone_number": phone_number,
+            "is_on_dnc_list": is_on_dnc
+        }
         
     except Exception as e:
-        logger.error(f"Error checking DNC: {e}", exc_info=True)
+        logger.error(f"Error checking DNC status: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to check DNC status: {str(e)}"
         )
-    finally:
-        db.close()

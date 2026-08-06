@@ -258,15 +258,9 @@ class ContactInfo(BaseModel):
     timezone: str = "UTC"
 
 
-class CallPolicy(BaseModel):
-    # Simplified policy - retry logic removed
-    context: Dict[str, Any] = Field(default_factory=dict)
-
-
 class VoiceTrigger(BaseModel):
     """Trigger for voice calls - direction determined by phone/sip_trunk presence"""
     contact: ContactInfo
-    policy: CallPolicy = Field(default_factory=CallPolicy)
     sip_trunk_id: Optional[str] = None
     context: Dict[str, Any] = Field(default_factory=dict)
     voice_trigger_id: str = Field(default="", description="Unique call identifier")

@@ -27,7 +27,8 @@ from livekit.agents.beta.tools import EndCallTool
 from livekit.plugins.turn_detector.english import EnglishModel
 
 from voice_agent.models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus
-from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
+from voice_agent.database import get_async_db_session
 from voice_agent.redis_client import check_kill_switch
 
 logger = logging.getLogger(__name__)
@@ -150,12 +151,14 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         logger.info(f"Business Support Agent activated for {self.call_session_id}")
         self.call_start_time = datetime.now(timezone.utc)
 
-        with VoiceAgentDB() as db:
-            db.update_call_status(
+        async with get_async_db_session() as db:
+            await CallSessionRepo.update_call_status(
+                session=db,
                 voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 status=CallStatus.CONNECTED,
             )
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="AGENT_CONNECTED",
                 voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
@@ -265,8 +268,9 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         # Speak transfer message and let it finish before the SIP REFER fires.
         await ctx.session.generate_reply(instructions=transfer_message)
 
-        with VoiceAgentDB() as db:
-            db.log_audit_event(
+        async with get_async_db_session() as db:
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="CALL_TRANSFER_INITIATED",
                 voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
@@ -309,13 +313,15 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             reason: str = "Customer request",
         ) -> str:
         """Add the current phone number to the DNC list."""
-        with VoiceAgentDB() as db:
-            db.add_to_dnc_list(
+        async with get_async_db_session() as db:
+            await DNCRepo.add_to_dnc_list(
+                session=db,
                 phone_e164=self.voice_trigger.contact.phone_e164,
                 reason=reason,
                 source="customer_request",
             )
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="DNC_ADDED",
                 voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
@@ -431,20 +437,18 @@ async def business_support_agent(ctx: agents.JobContext):
         if isinstance(metadata, str):
             metadata = json.loads(metadata) if metadata.strip() else {}
         if not metadata:
-            from models import ContactInfo, CallPolicy
+            from models import ContactInfo
             metadata = {
                 "contact": ContactInfo(phone_e164="+1234567890", name="Test User").model_dump(),
-                "policy": CallPolicy().model_dump(),
                 "context": {"test": True},
             }
         voice_trigger = VoiceTrigger(**metadata)
         logger.info(f"Processing voice trigger: {voice_trigger.voice_trigger_id}")
     except Exception as e:
         logger.warning(f"Failed to parse voice trigger: {e}. Falling back to console defaults.")
-        from models import ContactInfo, CallPolicy
+        from models import ContactInfo
         voice_trigger = VoiceTrigger(
             contact=ContactInfo(phone_e164="+1234567890", name="Test User"),
-            policy=CallPolicy(),
             context={"test": True},
         )
 
@@ -457,8 +461,9 @@ async def business_support_agent(ctx: agents.JobContext):
     # ------------------------------------------------------------------
     if direction == CallDirection.OUTBOUND and phone_number:
         try:
-            with VoiceAgentDB() as db:
-                if db.is_phone_on_dnc_list(phone_number):
+            async with get_async_db_session() as db:
+                is_on_dnc = await DNCRepo.is_phone_on_dnc_list(db, phone_number)
+                if is_on_dnc:
                     logger.warning(f"Phone {phone_number} is on DNC list - blocking call")
                     return
         except Exception as e:
@@ -469,19 +474,24 @@ async def business_support_agent(ctx: agents.JobContext):
     # ------------------------------------------------------------------
     call_session_id = None
     try:
-        with VoiceAgentDB() as db:
-            existing = db.get_call_by_voice_trigger_id(voice_trigger.voice_trigger_id)
+        async with get_async_db_session() as db:
+            existing = await CallSessionRepo.get_call_by_voice_trigger_id(
+                session=db,
+                voice_trigger_id=voice_trigger.voice_trigger_id
+            )
 
             if existing:
                 call_session_id = existing.id
-                db.update_call_status(
+                await CallSessionRepo.update_call_status(
+                    session=db,
                     voice_trigger_id=voice_trigger.voice_trigger_id,
                     status=CallStatus.INITIATED,
                     notes=f"Agent started, Room: {ctx.room.name}",
                 )
                 logger.info(f"Using existing call session: {call_session_id}")
             else:
-                session_record = db.create_call_session(
+                session_record = await CallSessionRepo.create_call_session(
+                    session=db,
                     voice_trigger_id=voice_trigger.voice_trigger_id,
                     direction=direction,
                     phone_e164=phone_number,
@@ -640,8 +650,9 @@ async def complete_call_session(
 
         outcome = agent_handler.generate_voice_outcome()
 
-        with VoiceAgentDB() as db:
-            db.complete_call(
+        async with get_async_db_session() as db:
+            await CallSessionRepo.complete_call(
+                session=db,
                 voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
                 transcript=agent_handler.transcript,
                 recording_url=agent_handler.recording_url,
@@ -652,7 +663,8 @@ async def complete_call_session(
                 notes=f"Call ended. Status: {final_status.value}",
             )
 
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="CALL_COMPLETED",
                 voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
                 call_session_id=agent_handler.call_session_id,

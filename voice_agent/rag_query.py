@@ -8,7 +8,8 @@ from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 
 from voice_agent.rag import query_knowledge_base
-from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.database import get_async_db_session
+from voice_agent.db_operations import RAGQueryRepo
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +64,16 @@ async def rag_query_tool(
         
         # Log the query if session ID provided
         if call_session_id:
-            db = VoiceAgentDB()
             from uuid import UUID
             try:
-                db.log_rag_query(
-                    query=query,
-                    results=results,
-                    source_tag=source_tag,
-                    call_session_id=UUID(call_session_id) if call_session_id else None
-                )
-                db.close()
+                async with get_async_db_session() as db:
+                    await RAGQueryRepo.log_rag_query(
+                        session=db,
+                        query=query,
+                        results=results,
+                        source_tag=source_tag,
+                        call_session_id=UUID(call_session_id) if call_session_id else None
+                    )
             except Exception as e:
                 logger.warning(f"Failed to log RAG query: {e}")
         

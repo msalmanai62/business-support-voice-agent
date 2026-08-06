@@ -17,12 +17,12 @@ import pytz
 from dotenv import load_dotenv
 
 from voice_agent.models import (
-    VoiceTrigger, ContactInfo, CallPolicy, 
+    VoiceTrigger, ContactInfo,
     CallDirection, CallStatus
 )
-from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
+from voice_agent.database import get_async_db_session
 from voice_agent.redis_client import check_kill_switch
-from voice_agent.call_policy import validate_call_window
 
 # Setup logging
 logging.basicConfig(
@@ -65,7 +65,6 @@ def create_voice_trigger(
             call_window_end=call_window_end,
             timezone=timezone
         ),
-        policy=CallPolicy(),
         sip_trunk_id=sip_trunk_id or SIP_TRUNK_ID,
         context=context or {
             "org_name": os.environ.get("ORG_NAME", "Business Support"),
@@ -144,8 +143,9 @@ async def initiate_outbound_call_async(
         }
     
     # Check DNC list
-    with VoiceAgentDB() as db:
-        if db.is_phone_on_dnc_list(phone_number):
+    async with get_async_db_session() as db:
+        is_on_dnc = await DNCRepo.is_phone_on_dnc_list(db, phone_number)
+        if is_on_dnc:
             logger.warning(f"Phone {phone_number} is on DNC list - call blocked")
             return {
                 "success": False,
@@ -172,8 +172,9 @@ async def initiate_outbound_call_async(
             logger.info(f"Outside call window: {window_validation['reason']}")
             
             # Create postponed session
-            with VoiceAgentDB() as db:
-                session = db.create_call_session(
+            async with get_async_db_session() as db:
+                session = await CallSessionRepo.create_call_session(
+                    session=db,
                     voice_trigger_id=trigger.voice_trigger_id,
                     direction=CallDirection.OUTBOUND,
                     phone_e164=phone_number,
@@ -181,10 +182,11 @@ async def initiate_outbound_call_async(
                     sip_trunk_id=trigger.sip_trunk_id,
                     call_window_start=call_window_start,
                     call_window_end=call_window_end,
-                    timezone=timezone,
+                    timezone_str=timezone,
                     context=context
                 )
-                db.update_call_status(
+                await CallSessionRepo.update_call_status(
+                    session=db,
                     voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.POSTPONED,
                     notes=f"Outside call window: {window_validation['reason']}"
@@ -200,8 +202,9 @@ async def initiate_outbound_call_async(
     # Create call session
     room_name = generate_room_name()
     try:
-        with VoiceAgentDB() as db:
-            session = db.create_call_session(
+        async with get_async_db_session() as db:
+            session = await CallSessionRepo.create_call_session(
+                session=db,
                 voice_trigger_id=trigger.voice_trigger_id,
                 direction=CallDirection.OUTBOUND,
                 phone_e164=phone_number,
@@ -209,12 +212,13 @@ async def initiate_outbound_call_async(
                 sip_trunk_id=trigger.sip_trunk_id,
                 call_window_start=call_window_start,
                 call_window_end=call_window_end,
-                timezone=timezone,
+                timezone_str=timezone,
                 context=context,
                 room_name=room_name
             )
 
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="CALL_INITIATED",
                 voice_trigger_id=trigger.voice_trigger_id,
                 details={
@@ -238,8 +242,9 @@ async def initiate_outbound_call_async(
         if job_id:
             logger.info(f"Call initiated successfully: {trigger.voice_trigger_id}")
             
-            with VoiceAgentDB() as db:
-                db.update_call_status(
+            async with get_async_db_session() as db:
+                await CallSessionRepo.update_call_status(
+                    session=db,
                     voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.INITIATED,
                     notes=f"Job ID: {job_id}, Room: {room_name}"
@@ -255,8 +260,9 @@ async def initiate_outbound_call_async(
         else:
             logger.error("Failed to dispatch agent job")
             
-            with VoiceAgentDB() as db:
-                db.update_call_status(
+            async with get_async_db_session() as db:
+                await CallSessionRepo.update_call_status(
+                    session=db,
                     voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.FAILED,
                     notes="Failed to dispatch agent job"
@@ -272,8 +278,9 @@ async def initiate_outbound_call_async(
     except Exception as e:
         logger.error(f"Error dispatching call: {e}")
         
-        with VoiceAgentDB() as db:
-            db.update_call_status(
+        async with get_async_db_session() as db:
+            await CallSessionRepo.update_call_status(
+                session=db,
                 voice_trigger_id=trigger.voice_trigger_id,
                 status=CallStatus.FAILED,
                 notes=f"Dispatch error: {str(e)}"

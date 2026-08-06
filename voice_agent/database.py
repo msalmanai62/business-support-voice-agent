@@ -1,16 +1,20 @@
 """
-Database Configuration and Session Management
+Database Configuration and Async Session Management
 """
 
 import os
-from contextlib import contextmanager
-from typing import Generator, Optional
+import logging
+from contextlib import asynccontextmanager, contextmanager
+from typing import AsyncGenerator, Generator, Optional
 
 from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import sessionmaker, Session
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from voice_agent.models import Base
+
+logger = logging.getLogger(__name__)
 
 
 # Database URL from environment or default
@@ -30,34 +34,119 @@ def get_database_url() -> str:
     return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
-# Create engine
-engine = create_engine(
-    get_database_url(),
-    pool_pre_ping=True,  # Verify connections before using
-    pool_recycle=300,    # Recycle connections after 5 minutes
-    echo=os.environ.get("SQLALCHEMY_ECHO", "false").lower() == "true"
+def get_async_database_url() -> str:
+    """Get async database URL from sync URL."""
+    sync_url = get_database_url()
+    # Replace postgresql:// with postgresql+asyncpg://
+    if sync_url.startswith("postgresql://"):
+        return sync_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    return sync_url
+
+
+# ============== Async Engine (Primary for production) ==============
+async_engine = create_async_engine(
+    get_async_database_url(),
+    pool_size=20,              # Base pool size for production
+    max_overflow=30,           # Additional connections for spikes
+    pool_timeout=30,           # Wait time for connection acquisition
+    pool_recycle=3600,         # Recycle connections after 1 hour
+    pool_pre_ping=True,        # Verify connections before using
+    pool_use_lifo=True,        # Use LIFO for better connection reuse
+    echo=os.environ.get("SQLALCHEMY_ECHO", "false").lower() == "true",
+    connect_args={
+        "connect_timeout": 10,
+        "command_timeout": 30,
+    }
 )
 
-# Session factory
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+# Async session factory
+AsyncSessionLocal = async_sessionmaker(
+    async_engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autocommit=False,
+    autoflush=False,
+)
 
 
+# ============== Sync Engine (For backwards compatibility and scripts) ==============
+sync_engine = create_engine(
+    get_database_url(),
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=30,
+    pool_recycle=3600,
+    pool_pre_ping=True,
+    pool_use_lifo=True,
+    echo=os.environ.get("SQLALCHEMY_ECHO", "false").lower() == "true",
+    poolclass=QueuePool,
+)
+
+# Sync session factory
+SessionLocal = sessionmaker(
+    autocommit=False, 
+    autoflush=False, 
+    bind=sync_engine
+)
+
+
+# ============== Async Session Management ==============
+@asynccontextmanager
+async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
+    """
+    Get an async database session as a context manager.
+    Commit handled by caller for explicit transaction control.
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception as e:
+            await session.rollback()
+            logger.error(f"Database session rollback due to error: {e}")
+            raise
+        finally:
+            await session.close()
+
+
+async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
+    """
+    FastAPI dependency that provides an async database session per request.
+    Closes the session automatically after the request is done.
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception as e:
+            await session.rollback()
+            logger.error(f"Database session rollback due to error: {e}")
+            raise
+        finally:
+            await session.close()
+
+
+# ============== Sync Session Management (for scripts/backwards compat) ==============
 @contextmanager
 def get_db_session() -> Generator[Session, None, None]:
-    """Get a database session as a context manager"""
+    """
+    Get a sync database session as a context manager.
+    Commit handled by caller for explicit transaction control.
+    """
     session = SessionLocal()
     try:
         yield session
         session.commit()
-    except Exception:
+    except Exception as e:
         session.rollback()
+        logger.error(f"Database session rollback due to error: {e}")
         raise
     finally:
         session.close()
 
 
 def get_db() -> Session:
-    """Get a database session (for dependency injection)"""
+    """Get a sync database session (for dependency injection in non-async contexts)"""
     db = SessionLocal()
     try:
         return db
@@ -65,11 +154,47 @@ def get_db() -> Session:
         db.close()
 
 
+# ============== Database Initialization ==============
+async def init_async_database():
+    """Initialize database tables using async engine"""
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+
 def init_database():
-    """Initialize database tables"""
-    Base.metadata.create_all(bind=engine)
+    """Initialize database tables using sync engine"""
+    Base.metadata.create_all(bind=sync_engine)
+
+
+async def drop_all_async_tables():
+    """Drop all tables using async engine (use with caution)"""
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
 
 
 def drop_all_tables():
-    """Drop all tables (use with caution)"""
-    Base.metadata.drop_all(bind=engine)
+    """Drop all tables using sync engine (use with caution)"""
+    Base.metadata.drop_all(bind=sync_engine)
+
+
+# ============== Health Check ==============
+async def health_check_async() -> bool:
+    """Check if async database connection is healthy"""
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute("SELECT 1")
+        return True
+    except Exception as e:
+        logger.error(f"Database health check failed: {e}")
+        return False
+
+
+def health_check() -> bool:
+    """Check if sync database connection is healthy"""
+    try:
+        with SessionLocal() as session:
+            session.execute("SELECT 1")
+        return True
+    except Exception as e:
+        logger.error(f"Database health check failed: {e}")
+        return False

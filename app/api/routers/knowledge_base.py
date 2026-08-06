@@ -8,7 +8,8 @@ from typing import List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
-from sqlalchemy import desc
+from sqlalchemy import select, func, desc, distinct
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
     AddDocumentRequest,
@@ -20,8 +21,8 @@ from app.api.schemas import (
     KnowledgeDocumentFilter,
     KnowledgeDocumentListResponse,
 )
-from app.api.dependencies import get_db_operations
-from voice_agent.db_operations import VoiceAgentDB
+from app.api.dependencies import get_async_db_session
+from voice_agent.db_operations import KnowledgeDocumentRepo, AuditLogRepo
 from voice_agent.models import KnowledgeDocument as KnowledgeDocumentModel
 from voice_agent.rag import ingest_documents, query_knowledge_base, delete_document_from_kb
 from app.config.settings import get_settings
@@ -34,7 +35,7 @@ router = APIRouter()
 @router.get("/documents", response_model=KnowledgeDocumentListResponse)
 async def list_documents(
     params: KnowledgeDocumentFilter = Depends(),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> KnowledgeDocumentListResponse:
     """
     List all documents in the knowledge base.
@@ -43,16 +44,18 @@ async def list_documents(
     Results are paginated and ordered by creation date (newest first).
     """
     try:
-        documents = db.list_knowledge_documents(
+        documents = await KnowledgeDocumentRepo.list_knowledge_documents(
+            session=db,
             source_tag=params.source_tag,
             limit=params.limit
         )
         
         # Get total count
-        query = db.session.query(KnowledgeDocumentModel)
+        count_stmt = select(func.count(KnowledgeDocumentModel.id))
         if params.source_tag:
-            query = query.filter(KnowledgeDocumentModel.source_tag == params.source_tag)
-        total = query.count()
+            count_stmt = count_stmt.where(KnowledgeDocumentModel.source_tag == params.source_tag)
+        total_result = await db.execute(count_stmt)
+        total = total_result.scalar()
         
         # Convert to response models
         doc_responses = [KnowledgeDocumentResponse.model_validate(doc) for doc in documents]
@@ -71,14 +74,12 @@ async def list_documents(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to list documents: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("/documents", response_model=AddDocumentResponse)
 async def add_document(
     request: AddDocumentRequest,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> AddDocumentResponse:
     """
     Add a document to the knowledge base.
@@ -113,7 +114,8 @@ async def add_document(
         
         # Log the action
         if result["chunks_added"] > 0:
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="DOCUMENT_ADDED",
                 voice_trigger_id=None,
                 details={
@@ -123,7 +125,7 @@ async def add_document(
                     "namespace": result["namespace"]
                 }
             )
-            db.session.commit()
+            await db.commit()
         
         logger.info(f"Added document {request.source} with {result['chunks_added']} chunks")
         
@@ -144,8 +146,6 @@ async def add_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to add document: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("/documents/upload", response_model=AddDocumentResponse)
@@ -153,7 +153,7 @@ async def upload_document(
     file: UploadFile = File(..., description="Document file to upload"),
     source_tag: str = Form("uploaded_document", description="Tag for the document source"),
     metadata: Optional[str] = Form(None, description="JSON metadata for the document"),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> AddDocumentResponse:
     """
     Upload and add a document to the knowledge base.
@@ -213,7 +213,8 @@ async def upload_document(
             
             # Log the action
             if result["chunks_added"] > 0:
-                db.log_audit_event(
+                await AuditLogRepo.log_audit_event(
+                    session=db,
                     event_type="DOCUMENT_UPLOADED",
                     voice_trigger_id=None,
                     details={
@@ -223,7 +224,7 @@ async def upload_document(
                         "namespace": result["namespace"]
                     }
                 )
-                db.session.commit()
+                await db.commit()
             
             logger.info(f"Uploaded document {file.filename} with {result['chunks_added']} chunks")
             
@@ -248,8 +249,6 @@ async def upload_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to upload document: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("/query", response_model=QueryKnowledgeBaseResponse)
@@ -311,7 +310,7 @@ async def query_documents(
 @router.get("/documents/{document_id}", response_model=KnowledgeDocumentResponse)
 async def get_document(
     document_id: UUID,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> KnowledgeDocumentResponse:
     """
     Get details of a specific knowledge document.
@@ -320,7 +319,7 @@ async def get_document(
     To get the content, query the knowledge base with relevant keywords.
     """
     try:
-        document = db.get_knowledge_document_with_chunks(document_id)
+        document = await KnowledgeDocumentRepo.get_knowledge_document_with_chunks(db, document_id)
         
         if not document:
             raise HTTPException(
@@ -338,14 +337,12 @@ async def get_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get document: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
     document_id: UUID,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> None:
     """
     Delete a document from the knowledge base.
@@ -359,9 +356,9 @@ async def delete_document(
     """
     try:
         # Get document details before deletion
-        document = db.session.query(KnowledgeDocumentModel).filter(
-            KnowledgeDocumentModel.id == document_id
-        ).first()
+        stmt = select(KnowledgeDocumentModel).where(KnowledgeDocumentModel.id == document_id)
+        res = await db.execute(stmt)
+        document = res.scalar_one_or_none()
         
         if not document:
             raise HTTPException(
@@ -369,19 +366,19 @@ async def delete_document(
                 detail=f"Document with ID {document_id} not found"
             )
         
-        
         # Delete from vector store
-        vector_deleted = delete_document_from_kb(
+        vector_deleted = await delete_document_from_kb(
             source=document.source,
             source_tag=document.source_tag
         )
         
         # Delete from database
-        db_deleted = db.delete_knowledge_document(document_id)
+        db_deleted = await KnowledgeDocumentRepo.delete_knowledge_document(db, document_id)
         
         if db_deleted:
             # Log the action
-            db.log_audit_event(
+            await AuditLogRepo.log_audit_event(
+                session=db,
                 event_type="DOCUMENT_DELETED",
                 voice_trigger_id=None,
                 details={
@@ -391,7 +388,7 @@ async def delete_document(
                     "vector_deleted": vector_deleted
                 }
             )
-            db.session.commit()
+            await db.commit()
             
             logger.info(f"Deleted document {document_id} (source: {document.source})")
         else:
@@ -408,13 +405,11 @@ async def delete_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to delete document: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/source-tags", response_model=List[str])
 async def get_source_tags(
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> List[str]:
     """
     Get a list of all source tags in the knowledge base.
@@ -422,11 +417,10 @@ async def get_source_tags(
     Source tags are used to categorize documents (e.g., 'support_docs', 'faq').
     """
     try:
-        from sqlalchemy import distinct
-        
+        stmt = select(distinct(KnowledgeDocumentModel.source_tag))
+        result = await db.execute(stmt)
         tags = [
-            row[0] for row in 
-            db.session.query(distinct(KnowledgeDocumentModel.source_tag)).all()
+            row[0] for row in result.all()
             if row[0]
         ]
         
@@ -438,5 +432,3 @@ async def get_source_tags(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get source tags: {str(e)}"
         )
-    finally:
-        db.close()

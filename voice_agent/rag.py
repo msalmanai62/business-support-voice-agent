@@ -1,12 +1,13 @@
 """
 RAG (Retrieval Augmented Generation) functionality
 Document ingestion and knowledge base querying using Pinecone
+All I/O bound blocking calls are run in thread pools using asyncio.to_thread to keep the event loop responsive.
 """
 
+import asyncio
 import hashlib
 import logging
 import os
-from functools import lru_cache
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 
@@ -41,12 +42,12 @@ def get_pinecone_client() -> Pinecone:
     return Pinecone(api_key=PINECONE_API_KEY)
 
 
-def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
-    """Ensure the Pinecone index exists with correct dimension"""
+async def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
+    """Ensure the Pinecone index exists with correct dimension (async/non-blocking)"""
     target_dimension = 3072  # Gemini embedding-001 full dimension
     
     try:
-        index_info = pc.describe_index(index_name)
+        index_info = await asyncio.to_thread(pc.describe_index, index_name)
         current_dimension = index_info.dimension
         
         if current_dimension != target_dimension:
@@ -55,10 +56,9 @@ def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
                 f"but need {target_dimension} for Gemini embeddings. "
                 f"Deleting and recreating index..."
             )
-            pc.delete_index(index_name)
+            await asyncio.to_thread(pc.delete_index, index_name)
             # Wait a moment for deletion
-            import time
-            time.sleep(2)
+            await asyncio.sleep(2)
             raise Exception("Index deleted for recreation")
         
         logger.info(f"Pinecone index '{index_name}' exists with correct dimension")
@@ -66,7 +66,8 @@ def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
     except Exception as e:
         if "not found" in str(e).lower() or "Index deleted" in str(e):
             logger.info(f"Creating Pinecone index: {index_name} with dimension {target_dimension}")
-            pc.create_index(
+            await asyncio.to_thread(
+                pc.create_index,
                 name=index_name,
                 dimension=target_dimension,
                 metric="cosine",
@@ -76,27 +77,27 @@ def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
             raise
 
 
+_vector_stores = {}
 
-@lru_cache(maxsize=32)
-def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
+
+async def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
     """
-    Get or create a Pinecone vector store for the tenant/source tag.
-    Uses lru_cache so the same instance is reused within a process.
+    Get or create a Pinecone vector store for the tenant/source tag (async/non-blocking).
+    Caches the store so the same instance is reused within a process.
     """
+    namespace = "default"
+    if namespace in _vector_stores:
+        return _vector_stores[namespace]
+        
     pc = get_pinecone_client()
-    ensure_index_exists(pc, PINECONE_INDEX_NAME)
+    await ensure_index_exists(pc, PINECONE_INDEX_NAME)
     
     index = pc.Index(PINECONE_INDEX_NAME)
     embeddings = GoogleGenerativeAIEmbeddings(
         google_api_key=GOOGLE_API_KEY,
         model="models/gemini-embedding-001",
-        # Truncate to 768 dimensions to match existing index
-        # Gemini embedding-001 outputs 3072 by default
-        # Remove this if you recreate index with dimension=3072
         task_type="SEMANTIC_SIMILARITY"
     )
-    
-    namespace = "default"
     
     vector_store = PineconeVectorStore(
         embedding=embeddings,
@@ -104,6 +105,7 @@ def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
         namespace=namespace,
     )
     
+    _vector_stores[namespace] = vector_store
     logger.debug(f"[RAG] Initialized vector store for namespace={namespace}")
     return vector_store
 
@@ -148,7 +150,8 @@ async def ingest_documents(
     metadata: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
-    Ingest documents into the knowledge base.
+    Ingest documents into the knowledge base. All file I/O and network operations
+    are non-blocking.
     
     Args:
         sources: List of file paths to ingest
@@ -158,7 +161,8 @@ async def ingest_documents(
     Returns:
         Dictionary with ingestion results
     """
-    from voice_agent.db_operations import VoiceAgentDB
+    from voice_agent.database import get_async_db_session
+    from voice_agent.db_operations import KnowledgeDocumentRepo
     
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -170,90 +174,89 @@ async def ingest_documents(
     processed_sources: List[str] = []
     failed_sources: List[str] = []
     
-    db = VoiceAgentDB()
+    async with get_async_db_session() as db:
+        for src in sources:
+            try:
+                # Load documents based on file type in thread pool
+                loader = get_document_loader(src)
+                raw_docs = await asyncio.to_thread(loader.load)
+                
+                # Compute full content hash for deduplication
+                full_content = "\n\n".join([doc.page_content for doc in raw_docs])
+                content_hash = compute_content_hash(full_content)
+                
+                # Check if document already exists
+                existing = await KnowledgeDocumentRepo.get_knowledge_document_by_hash(db, content_hash)
+                if existing:
+                    logger.info(f"[Ingest] Skipping duplicate document: {src}")
+                    continue
+                
+                # Enrich metadata
+                doc_metadata = metadata or {}
+                for doc in raw_docs:
+                    doc.metadata.update({
+                        "source": src,
+                        "source_tag": source_tag,
+                        "content_hash": content_hash,
+                        **doc_metadata
+                    })
+                
+                # Split documents
+                chunks = splitter.split_documents(raw_docs)
+                all_docs.extend(chunks)
+                processed_sources.append(src)
+                
+                # Store in database
+                doc_type = get_document_type(src)
+                kb_doc = await KnowledgeDocumentRepo.add_knowledge_document(
+                    session=db,
+                    source=src,
+                    source_tag=source_tag,
+                    document_type=doc_type,
+                    content_hash=content_hash,
+                    title=Path(src).name,
+                    metadata=doc_metadata
+                )
+                
+                # Prepare chunks for vector store
+                chunk_data = []
+                for i, chunk in enumerate(chunks):
+                    chunk_data.append({
+                        'content': chunk.page_content,
+                        'chunk_index': i,
+                        'start_index': chunk.metadata.get('start_index'),
+                        'end_index': chunk.metadata.get('end_index')
+                    })
+                
+                await KnowledgeDocumentRepo.add_knowledge_chunks(db, kb_doc.id, chunk_data)
+                
+                logger.info(f"[Ingest] Processed {len(chunks)} chunks from '{src}'")
+                
+            except Exception as e:
+                logger.error(f"[Ingest] Failed loading '{src}': {e}")
+                failed_sources.append(src)
     
-    for src in sources:
-        try:
-            # Load documents based on file type
-            loader = get_document_loader(src)
-            raw_docs = loader.load()
-            
-            # Compute full content hash for deduplication
-            full_content = "\n\n".join([doc.page_content for doc in raw_docs])
-            content_hash = compute_content_hash(full_content)
-            
-            # Check if document already exists
-            existing = db.get_knowledge_document_by_hash(content_hash)
-            if existing:
-                logger.info(f"[Ingest] Skipping duplicate document: {src}")
-                continue
-            
-            # Enrich metadata
-            doc_metadata = metadata or {}
-            for doc in raw_docs:
-                doc.metadata.update({
-                    "source": src,
-                    "source_tag": source_tag,
-                    "content_hash": content_hash,
-                    **doc_metadata
-                })
-            
-            # Split documents
-            chunks = splitter.split_documents(raw_docs)
-            all_docs.extend(chunks)
-            processed_sources.append(src)
-            
-            # Store in database
-            doc_type = get_document_type(src)
-            kb_doc = db.add_knowledge_document(
-                source=src,
-                source_tag=source_tag,
-                document_type=doc_type,
-                content_hash=content_hash,
-                title=Path(src).name,
-                metadata=doc_metadata
-            )
-            
-            # Prepare chunks for vector store
-            chunk_data = []
-            for i, chunk in enumerate(chunks):
-                chunk_data.append({
-                    'content': chunk.page_content,
-                    'chunk_index': i,
-                    'start_index': chunk.metadata.get('start_index'),
-                    'end_index': chunk.metadata.get('end_index')
-                })
-            
-            db.add_knowledge_chunks(kb_doc.id, chunk_data)
-            
-            logger.info(f"[Ingest] Processed {len(chunks)} chunks from '{src}'")
-            
-        except Exception as e:
-            logger.error(f"[Ingest] Failed loading '{src}': {e}")
-            failed_sources.append(src)
-    
-    # Store all chunks in vector store
+    # Store all chunks in vector store asynchronously
     vectors_added = 0
     if all_docs:
         try:
-            vector_store = get_vector_store(source_tag)
-            vector_store.add_documents(all_docs)
+            vector_store = await get_vector_store(source_tag)
+            # add_documents is blocking/sync for network request, run in thread pool
+            await asyncio.to_thread(vector_store.add_documents, all_docs)
             vectors_added = len(all_docs)
             
             logger.info(
-                f"[Ingest] namespace={_build_namespace(source_tag)} "
+                f"[Ingest] namespace=default"
                 f"+{len(all_docs)} chunks from {len(processed_sources)} sources"
             )
         except Exception as e:
             logger.error(f"[Ingest] Failed to add to vector store: {e}")
     
-    db.close()
-    
     return {
         "chunks_added": vectors_added,
         "sources_processed": processed_sources,
         "sources_failed": failed_sources,
-        "namespace": _build_namespace(source_tag)
+        "namespace": "default"
     }
 
 
@@ -265,7 +268,7 @@ async def query_knowledge_base(
     min_score: float = 0.7
 ) -> List[Dict[str, Any]]:
     """
-    Query the knowledge base for relevant documents.
+    Query the knowledge base for relevant documents (async/non-blocking).
     
     Args:
         query: Search query string
@@ -279,14 +282,14 @@ async def query_knowledge_base(
     """
     
     try:
-        vector_store = get_vector_store(source_tag)
+        vector_store = await get_vector_store(source_tag)
         
         # Build filter dictionary
         filter_dict = {}
         if metadata_filters:
             filter_dict.update(metadata_filters)
         
-        # Similarity search with relevance scores
+        # Similarity search with relevance scores is already async in langchain (asimilarity_search_with_score)
         results = await vector_store.asimilarity_search_with_score(
             query=query,
             k=k,
@@ -312,12 +315,12 @@ async def query_knowledge_base(
         return []
 
 
-def delete_document_from_kb(
+async def delete_document_from_kb(
     source: str,
     source_tag: Optional[str] = None
 ) -> bool:
     """
-    Delete a document from the knowledge base.
+    Delete a document from the knowledge base (async/non-blocking).
     
     Args:
         source: Source file path to delete
@@ -329,10 +332,11 @@ def delete_document_from_kb(
     try:
         pc = get_pinecone_client()
         index = pc.Index(PINECONE_INDEX_NAME)
-        namespace = _build_namespace(source_tag)
+        namespace = "default"
         
-        # Delete by metadata filter
-        index.delete(
+        # Delete by metadata filter in thread pool
+        await asyncio.to_thread(
+            index.delete,
             namespace=namespace,
             filter={"source": source}
         )
@@ -345,14 +349,14 @@ def delete_document_from_kb(
         return False
 
 
-def list_namespaces() -> List[str]:
-    """List all namespaces"""
+async def list_namespaces() -> List[str]:
+    """List all namespaces (async/non-blocking)"""
     try:
         pc = get_pinecone_client()
         index = pc.Index(PINECONE_INDEX_NAME)
         
-        # Get index stats
-        stats = index.describe_index_stats()
+        # Get index stats in thread pool
+        stats = await asyncio.to_thread(index.describe_index_stats)
         namespaces = list(stats.namespaces.keys())
                 
         return namespaces
@@ -363,24 +367,11 @@ def list_namespaces() -> List[str]:
 
 
 if __name__ == "__main__":
-    import asyncio
-
-    ## Example 1: Ingest documents
-    print("=" * 50)
-    print("EXAMPLE 1: Ingesting documents")
-    print("=" * 50)
-    
-    # result = asyncio.run(ingest_documents(
-    #     sources=['codingtron.txt'],
-    #     source_tag='codingtron'
-    # ))
-    # print(f"Ingestion result: {result}")
-
     # Test listing namespaces
     print("\n" + "=" * 50)
     print("Listing namespaces")
     print("=" * 50)
-    namespaces = list_namespaces()
+    namespaces = asyncio.run(list_namespaces())
     print("Available namespaces:", namespaces)
     
     ## Example 2: Query knowledge base
@@ -405,4 +396,3 @@ if __name__ == "__main__":
             print(f"Content: {result['content'][:200]}...")
     
     asyncio.run(query_example())
-

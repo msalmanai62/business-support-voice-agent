@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Document Ingestion Script
-Add documents (PDF, TXT) to the RAG knowledge base
+Add documents (PDF, TXT) to the RAG knowledge base using async repository pattern
 """
 
 import asyncio
@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import List
 
 from voice_agent.rag import ingest_documents
-from voice_agent.db_operations import VoiceAgentDB
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,6 +24,7 @@ logger = logging.getLogger(__name__)
 async def ingest_single_file(
     file_path: str,
     source_tag: str,
+    tenant: str = "default",
     metadata: dict = None
 ) -> dict:
     """Ingest a single file"""
@@ -52,6 +52,7 @@ async def ingest_single_file(
 async def ingest_directory(
     directory: str,
     source_tag: str,
+    tenant: str = "default",
     extensions: List[str] = None,
     recursive: bool = True
 ) -> dict:
@@ -98,31 +99,27 @@ async def ingest_directory(
     }
 
 
-def list_documents(source_tag: str = None) -> list:
+async def list_documents(source_tag: str = None) -> list:
     """List documents in the knowledge base"""
-    db = VoiceAgentDB()
+    from voice_agent.database import get_async_db_session
+    from voice_agent.db_operations import KnowledgeDocumentRepo
     
-    query = db.session.query(db.session.query().select_from(db.session.query().column('knowledge_documents').c))
-    
-    if source_tag:
-        query = query.filter(db.session.query().column('source_tag') == source_tag)
-    
-    docs = query.all()
-    
-    result = []
-    for doc in docs:
-        result.append({
-            "id": str(doc.id),
-            "source": doc.source,
-            "source_tag": doc.source_tag,
-            "document_type": doc.document_type.value,
-            "title": doc.title,
-            "created_at": doc.created_at.isoformat(),
-            "chunks": len(doc.chunks) if hasattr(doc, 'chunks') else 0
-        })
-    
-    db.close()
-    return result
+    async with get_async_db_session() as db:
+        docs = await KnowledgeDocumentRepo.list_knowledge_documents(db, source_tag=source_tag)
+        
+        result = []
+        for doc in docs:
+            result.append({
+                "id": str(doc.id),
+                "source": doc.source,
+                "source_tag": doc.source_tag,
+                "document_type": doc.document_type.value,
+                "title": doc.title,
+                "created_at": doc.created_at.isoformat(),
+                "chunks": len(doc.chunks) if hasattr(doc, 'chunks') else 0
+            })
+        
+        return result
 
 
 def main():
@@ -188,7 +185,7 @@ def main():
             return 1
             
     elif args.command == 'list':
-        docs = list_documents(args.tag)
+        docs = asyncio.run(list_documents(args.tag))
         
         if not docs:
             print("No documents found in knowledge base")
@@ -201,7 +198,7 @@ def main():
     elif args.command == 'delete':
         from voice_agent.rag import delete_document_from_kb
         
-        success = delete_document_from_kb(args.tenant, args.source, args.tag)
+        success = asyncio.run(delete_document_from_kb(args.source, args.tag))
         
         if success:
             print(f"✓ Deleted document: {args.source}")

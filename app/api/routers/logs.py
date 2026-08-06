@@ -8,15 +8,16 @@ from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import desc, and_
+from sqlalchemy import select, func, desc, distinct
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
     AuditLogResponse,
     AuditLogListResponse,
     AuditLogFilter,
 )
-from app.api.dependencies import get_db_operations
-from voice_agent.db_operations import VoiceAgentDB
+from app.api.dependencies import get_async_db_session
+from voice_agent.db_operations import AuditLogRepo
 from voice_agent.models import AuditLog as AuditLogModel
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ router = APIRouter()
 @router.get("", response_model=AuditLogListResponse)
 async def list_audit_logs(
     params: AuditLogFilter = Depends(),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> AuditLogListResponse:
     """
     List audit logs with optional filtering.
@@ -49,29 +50,32 @@ async def list_audit_logs(
     """
     try:
         # Build query
-        query = db.session.query(AuditLogModel)
+        stmt = select(AuditLogModel)
         
         # Apply filters
         if params.voice_trigger_id:
-            query = query.filter(AuditLogModel.voice_trigger_id == params.voice_trigger_id)
+            stmt = stmt.where(AuditLogModel.voice_trigger_id == params.voice_trigger_id)
         
         if params.event_type:
-            query = query.filter(AuditLogModel.event_type == params.event_type)
+            stmt = stmt.where(AuditLogModel.event_type == params.event_type)
         
         if params.date_from:
-            query = query.filter(AuditLogModel.created_at >= params.date_from)
+            stmt = stmt.where(AuditLogModel.created_at >= params.date_from)
         
         if params.date_to:
-            query = query.filter(AuditLogModel.created_at <= params.date_to)
+            stmt = stmt.where(AuditLogModel.created_at <= params.date_to)
         
         # Get total count
-        total = query.count()
+        count_stmt = select(func.count(AuditLogModel.id)).select_from(stmt.subquery())
+        total_result = await db.execute(count_stmt)
+        total = total_result.scalar()
         
         # Apply pagination and ordering
-        logs = query.order_by(desc(AuditLogModel.created_at)) \
+        stmt = stmt.order_by(desc(AuditLogModel.created_at)) \
                     .offset(params.offset) \
-                    .limit(params.limit) \
-                    .all()
+                    .limit(params.limit)
+        result = await db.execute(stmt)
+        logs = result.scalars().all()
         
         # Convert to response models
         log_responses = [AuditLogResponse.model_validate(log) for log in logs]
@@ -90,15 +94,13 @@ async def list_audit_logs(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to list audit logs: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/by-correlation/{voice_trigger_id}", response_model=AuditLogListResponse)
 async def get_logs_by_correlation(
     voice_trigger_id: str,
     limit: int = Query(100, ge=1, le=500, description="Maximum number of logs to return"),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> AuditLogListResponse:
     """
     Get all audit logs for a specific correlation ID.
@@ -107,7 +109,8 @@ async def get_logs_by_correlation(
     Useful for debugging and understanding the full lifecycle of a call.
     """
     try:
-        logs = db.get_audit_logs(
+        logs = await AuditLogRepo.get_audit_logs(
+            session=db,
             voice_trigger_id=voice_trigger_id,
             limit=limit
         )
@@ -131,13 +134,11 @@ async def get_logs_by_correlation(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get logs: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/event-types", response_model=list)
 async def get_event_types(
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> list:
     """
     Get a list of all distinct event types in the audit logs.
@@ -145,11 +146,10 @@ async def get_event_types(
     Useful for discovering what event types are available for filtering.
     """
     try:
-        from sqlalchemy import distinct
-        
+        stmt = select(distinct(AuditLogModel.event_type))
+        result = await db.execute(stmt)
         event_types = [
-            row[0] for row in 
-            db.session.query(distinct(AuditLogModel.event_type)).all()
+            row[0] for row in result.all()
             if row[0]
         ]
         
@@ -161,15 +161,13 @@ async def get_event_types(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get event types: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/recent", response_model=AuditLogListResponse)
 async def get_recent_logs(
     minutes: int = Query(60, ge=1, le=1440, description="Minutes to look back"),
     limit: int = Query(50, ge=1, le=200, description="Maximum number of logs to return"),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> AuditLogListResponse:
     """
     Get recent audit logs from the last N minutes.
@@ -181,15 +179,16 @@ async def get_recent_logs(
         
         cutoff = datetime.utcnow() - timedelta(minutes=minutes)
         
-        query = db.session.query(AuditLogModel).filter(
-            AuditLogModel.created_at >= cutoff
-        )
+        stmt = select(AuditLogModel).where(AuditLogModel.created_at >= cutoff)
         
-        total = query.count()
+        # Get total count
+        count_stmt = select(func.count(AuditLogModel.id)).where(AuditLogModel.created_at >= cutoff)
+        total_result = await db.execute(count_stmt)
+        total = total_result.scalar()
         
-        logs = query.order_by(desc(AuditLogModel.created_at)) \
-                    .limit(limit) \
-                    .all()
+        stmt = stmt.order_by(desc(AuditLogModel.created_at)).limit(limit)
+        result = await db.execute(stmt)
+        logs = result.scalars().all()
         
         log_responses = [AuditLogResponse.model_validate(log) for log in logs]
         
@@ -207,5 +206,3 @@ async def get_recent_logs(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get recent logs: {str(e)}"
         )
-    finally:
-        db.close()

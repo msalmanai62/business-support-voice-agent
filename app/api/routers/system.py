@@ -4,16 +4,19 @@ System Router - Endpoints for system configuration and health checks
 
 import logging
 from typing import Optional, Dict, Any
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
     SystemConfigRequest,
     SystemConfigResponse,
     KillSwitchStatus,
 )
-from app.api.dependencies import get_db_operations
-from voice_agent.db_operations import VoiceAgentDB
+from app.api.dependencies import get_async_db_session
+from voice_agent.db_operations import SystemConfigRepo, AuditLogRepo
 from voice_agent.redis_client import check_kill_switch, toggle_kill_switch
 from app.config.settings import get_settings, Settings
 
@@ -92,7 +95,7 @@ async def get_kill_switch_status() -> KillSwitchStatus:
 @router.post("/kill-switch/{action}", response_model=KillSwitchStatus)
 async def control_kill_switch(
     action: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> KillSwitchStatus:
     """
     Enable or disable the kill switch.
@@ -119,7 +122,8 @@ async def control_kill_switch(
             # Still continue, will check env var fallback
         
         # Log the action
-        db.log_audit_event(
+        await AuditLogRepo.log_audit_event(
+            session=db,
             event_type="KILL_SWITCH_CHANGED",
             voice_trigger_id=None,
             details={
@@ -128,7 +132,7 @@ async def control_kill_switch(
                 "previous_state": not new_state
             }
         )
-        db.session.commit()
+        await db.commit()
         
         logger.warning(f"Kill switch {action}d")
         
@@ -145,20 +149,18 @@ async def control_kill_switch(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to control kill switch: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/settings/{key}", response_model=SystemConfigResponse)
 async def get_config_value(
     key: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> SystemConfigResponse:
     """
     Get a specific system configuration value by key.
     """
     try:
-        config = db.get_config(key)
+        config = await SystemConfigRepo.get_config(db, key)
         
         if not config:
             raise HTTPException(
@@ -182,14 +184,12 @@ async def get_config_value(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get configuration: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.post("/settings", response_model=SystemConfigResponse)
 async def set_config_value(
     request: SystemConfigRequest,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> SystemConfigResponse:
     """
     Set a system configuration value.
@@ -201,14 +201,15 @@ async def set_config_value(
     This is useful for runtime configuration that should persist across restarts.
     """
     try:
-        config = db.set_config(
+        config = await SystemConfigRepo.set_config(
+            session=db,
             key=request.key,
             value=request.value,
             value_json=request.value_json,
             description=request.description
         )
         
-        db.session.commit()
+        await db.commit()
         
         logger.info(f"Updated configuration: {request.key}")
         
@@ -226,8 +227,6 @@ async def set_config_value(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to set configuration: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/health/detailed")
@@ -251,12 +250,11 @@ async def get_detailed_health() -> Dict[str, Any]:
     
     # Check Database
     try:
-        from voice_agent.database import engine
+        from voice_agent.database import async_engine
         from sqlalchemy import text
         
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-            conn.commit()
+        async with async_engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
         
         health_status["components"]["database"] = {
             "status": "healthy",
@@ -271,7 +269,7 @@ async def get_detailed_health() -> Dict[str, Any]:
     
     # Check Redis
     try:
-        from voice_agent.utils.redis_client import get_redis_client
+        from voice_agent.redis_client import get_redis_client
         
         redis_client = get_redis_client()
         if redis_client:
@@ -335,6 +333,3 @@ async def get_detailed_health() -> Dict[str, Any]:
         }
     
     return health_status
-
-
-from datetime import datetime

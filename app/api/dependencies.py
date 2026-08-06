@@ -4,80 +4,36 @@ API Dependencies - Database session management and authentication
 
 import logging
 from typing import AsyncGenerator, Optional, Generator
-from contextlib import asynccontextmanager
 
 from fastapi import Depends, HTTPException, status, Header
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from voice_agent.database import SessionLocal, get_database_url
-from voice_agent.db_operations import VoiceAgentDB
+from voice_agent.database import get_async_db, SessionLocal
 from app.config.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
 
-# Create async engine for async database operations
-# Convert PostgreSQL URL to async version
-def get_async_database_url() -> str:
-    """Get async database URL from sync URL."""
-    sync_url = get_database_url()
-    # Replace postgresql:// with postgresql+asyncpg://
-    if sync_url.startswith("postgresql://"):
-        return sync_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return sync_url
-
-
-# Async engine (created lazily)
-_async_engine = None
-
-
-def get_async_engine():
-    """Get or create async engine."""
-    global _async_engine
-    if _async_engine is None:
-        _async_engine = create_async_engine(
-            get_async_database_url(),
-            pool_pre_ping=True,
-            pool_recycle=300,
-            echo=False,
-        )
-    return _async_engine
-
-
-# Async session factory
-AsyncSessionLocal = async_sessionmaker(
-    get_async_engine(),
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autocommit=False,
-    autoflush=False,
-)
-
-
-async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
+# Use the async session from database.py
+async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
     """
     Get async database session as FastAPI dependency.
+    Uses the session from database.py which handles commit/rollback.
     
     Usage:
         @app.get("/items")
-        async def get_items(db: AsyncSession = Depends(get_async_db)):
+        async def get_items(db: AsyncSession = Depends(get_async_db_session)):
             ...
     """
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
+    async for session in get_async_db():
+        yield session
 
 
 def get_sync_db() -> Generator[Session, None, None]:
     """
     Get sync database session as FastAPI dependency.
+    For backwards compatibility with non-async endpoints.
     
     Usage:
         @app.get("/items")
@@ -93,19 +49,6 @@ def get_sync_db() -> Generator[Session, None, None]:
         raise
     finally:
         db.close()
-
-
-def get_db_operations() -> VoiceAgentDB:
-    """
-    Get VoiceAgentDB instance as FastAPI dependency.
-    This creates a new instance that manages its own session.
-    
-    Usage:
-        @app.get("/calls")
-        def get_calls(db: VoiceAgentDB = Depends(get_db_operations)):
-            ...
-    """
-    return VoiceAgentDB()
 
 
 # Authentication dependencies (placeholder for future implementation)

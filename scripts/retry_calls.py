@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Call Retry Script
-Checks for failed calls that should be retried and initiates them
+Checks for failed calls that should be retried and initiates them using async repository pattern
 """
 
 import asyncio
@@ -13,11 +13,12 @@ from datetime import datetime, timezone, timedelta
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from voice_agent.db_operations import VoiceAgentDB
-from voice_agent.models import CallStatus, Disposition, CallDirection
-from voice_agent.utils.call_policy import should_retry_call, should_make_call
+from sqlalchemy import select
+from voice_agent.database import get_async_db_session
+from voice_agent.db_operations import CallSessionRepo, AuditLogRepo
+from voice_agent.models import CallStatus, CallDirection, CallSession
 from voice_agent.utils.redis_client import check_kill_switch
-from scripts.outbound_call import initiate_outbound_call
+from scripts.outbound_call import initiate_outbound_call_async
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,7 +27,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def find_calls_to_retry(hours_lookback: int = 48) -> list:
+async def find_calls_to_retry(hours_lookback: int = 48) -> list:
     """
     Find calls that should be retried based on their disposition
     
@@ -36,18 +37,16 @@ def find_calls_to_retry(hours_lookback: int = 48) -> list:
     Returns:
         List of call sessions to retry
     """
-    with VoiceAgentDB() as db:
+    async with get_async_db_session() as db:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours_lookback)
         
-        # Query recent calls that might be eligible for retry
-        # This is a simplified query - in production, you might want more sophisticated logic
-        calls = db.session.query(db.session.query().select_from(db.session.query().column('call_sessions').c).filter(
-            db.session.query().column('created_at') >= cutoff,
-            db.session.query().column('direction') == CallDirection.OUTBOUND.value,
-            db.session.query().column('status').in_([CallStatus.FAILED, CallStatus.NO_ANSWER])
-        ).all())
-        
-        return calls if calls else []
+        stmt = select(CallSession).where(
+            CallSession.created_at >= cutoff,
+            CallSession.direction == CallDirection.OUTBOUND,
+            CallSession.status.in_([CallStatus.FAILED, CallStatus.NO_ANSWER])
+        )
+        result = await db.execute(stmt)
+        return result.scalars().all()
 
 
 def should_retry_session(session) -> tuple:
@@ -57,18 +56,25 @@ def should_retry_session(session) -> tuple:
     Returns:
         (should_retry: bool, reason: str)
     """
-    # Check if already at max attempts
-    if session.attempt_number >= session.max_attempts:
+    # If attempt attributes do not exist, default them or skip safely
+    attempt_number = getattr(session, 'attempt_number', 1)
+    max_attempts = getattr(session, 'max_attempts', 3)
+    
+    if attempt_number >= max_attempts:
         return False, "Max attempts reached"
     
-    # Check timebox
-    timebox_end = session.first_attempt_at + timedelta(hours=session.timebox_hours)
+    first_attempt_at = getattr(session, 'first_attempt_at', session.created_at)
+    timebox_hours = getattr(session, 'timebox_hours', 24)
+    
+    timebox_end = first_attempt_at + timedelta(hours=timebox_hours)
     if datetime.now(timezone.utc) > timebox_end:
         return False, "Timebox expired"
     
-    # Check retry interval
-    time_since_last = datetime.now(timezone.utc) - session.last_attempt_at
-    retry_interval = timedelta(minutes=session.retry_interval_minutes)
+    last_attempt_at = getattr(session, 'last_attempt_at', session.created_at)
+    retry_interval_minutes = getattr(session, 'retry_interval_minutes', 60)
+    
+    time_since_last = datetime.now(timezone.utc) - last_attempt_at
+    retry_interval = timedelta(minutes=retry_interval_minutes)
     
     if time_since_last < retry_interval:
         minutes_remaining = int((retry_interval - time_since_last).total_seconds() / 60)
@@ -77,7 +83,7 @@ def should_retry_session(session) -> tuple:
     return True, "Retry eligible"
 
 
-def process_retry(session) -> dict:
+async def process_retry(session) -> dict:
     """
     Process a single retry
     
@@ -96,12 +102,13 @@ def process_retry(session) -> dict:
     
     # Build context from existing session
     context = session.context or {}
+    attempt_number = getattr(session, 'attempt_number', 1)
+    max_attempts = getattr(session, 'max_attempts', 3)
     
-    logger.info(f"Retrying call {session.voice_trigger_id} (attempt {session.attempt_number + 1}/{session.max_attempts})")
+    logger.info(f"Retrying call {session.voice_trigger_id} (attempt {attempt_number + 1}/{max_attempts})")
     
     # Initiate new call with incremented attempt number
-    # Note: This creates a new voice_trigger_id, but references the original
-    result = initiate_outbound_call(
+    result = await initiate_outbound_call_async(
         phone_number=session.phone_e164,
         contact_name=session.contact_name,
         context=context,
@@ -113,29 +120,34 @@ def process_retry(session) -> dict:
     
     # If successful, update original session
     if result["success"]:
-        with VoiceAgentDB() as db:
-            # Update original session
-            session.attempt_number += 1
-            session.last_attempt_at = datetime.now(timezone.utc)
-            session.status = CallStatus.INITIATED
+        async with get_async_db_session() as db:
+            stmt = select(CallSession).where(CallSession.id == session.id)
+            res = await db.execute(stmt)
+            db_session = res.scalar_one_or_none()
             
-            # Log retry
-            db.log_audit_event(
-                event_type="CALL_RETRY_INITIATED",
-                voice_trigger_id=session.voice_trigger_id,
-                details={
-                    "new_voice_trigger_id": result["voice_trigger_id"],
-                    "attempt_number": session.attempt_number,
-                    "room_name": result.get("room_name")
-                }
-            )
-            
-            db.session.commit()
+            if db_session:
+                if hasattr(db_session, 'attempt_number'):
+                    db_session.attempt_number += 1
+                db_session.last_attempt_at = datetime.now(timezone.utc)
+                db_session.status = CallStatus.INITIATED
+                
+                # Log retry
+                await AuditLogRepo.log_audit_event(
+                    session=db,
+                    event_type="CALL_RETRY_INITIATED",
+                    voice_trigger_id=db_session.voice_trigger_id,
+                    details={
+                        "new_voice_trigger_id": result["voice_trigger_id"],
+                        "attempt_number": getattr(db_session, 'attempt_number', 1),
+                        "room_name": result.get("room_name")
+                    }
+                )
+                await db.commit()
     
     return result
 
 
-def run_retry_cycle(max_retries: int = 10) -> dict:
+async def run_retry_cycle(max_retries: int = 10) -> dict:
     """
     Run a single retry cycle
     
@@ -156,7 +168,7 @@ def run_retry_cycle(max_retries: int = 10) -> dict:
         }
     
     # Find eligible calls
-    eligible_calls = find_calls_to_retry()
+    eligible_calls = await find_calls_to_retry()
     
     if not eligible_calls:
         logger.info("No calls eligible for retry")
@@ -174,7 +186,7 @@ def run_retry_cycle(max_retries: int = 10) -> dict:
     failed = 0
     
     for session in eligible_calls[:max_retries]:
-        result = process_retry(session)
+        result = await process_retry(session)
         processed += 1
         
         if result["success"]:
@@ -208,7 +220,7 @@ def main():
         logger.info(f"Starting retry loop (interval: {args.interval}s)")
         while True:
             try:
-                run_retry_cycle(max_retries=args.max)
+                asyncio.run(run_retry_cycle(max_retries=args.max))
                 logger.info(f"Sleeping for {args.interval}s...")
                 import time
                 time.sleep(args.interval)
@@ -220,7 +232,7 @@ def main():
                 import time
                 time.sleep(60)  # Sleep and retry on error
     else:
-        result = run_retry_cycle(max_retries=args.max)
+        result = asyncio.run(run_retry_cycle(max_retries=args.max))
         print(f"Retry cycle complete: {result}")
 
     return 0

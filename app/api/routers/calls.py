@@ -8,8 +8,7 @@ from typing import List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
-from sqlalchemy import desc, and_, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
     OutboundCallRequest,
@@ -22,9 +21,9 @@ from app.api.schemas import (
     CallDirection,
     CallStatus,
 )
-from app.api.dependencies import get_sync_db, get_db_operations
-from voice_agent.db_operations import VoiceAgentDB
-from voice_agent.models import CallSession as CallSessionModel, CallDirection as ModelCallDirection
+from app.api.dependencies import get_async_db_session
+from voice_agent.db_operations import CallSessionRepo, DNCRepo
+from voice_agent.models import CallSession as CallSessionModel
 from voice_agent.redis_client import check_kill_switch
 from scripts.outbound_call import initiate_outbound_call_async
 
@@ -37,7 +36,7 @@ router = APIRouter()
 async def make_outbound_call(
     request: OutboundCallRequest,
     background_tasks: BackgroundTasks,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> OutboundCallResponse:
     """
     Initiate an outbound call to a phone number.
@@ -52,9 +51,6 @@ async def make_outbound_call(
     The call is processed asynchronously. Use the voice_trigger_id to track status.
     """
     try:
-        # Import here to avoid circular imports
-        from scripts.outbound_call import initiate_outbound_call
-        
         # Check kill switch
         if check_kill_switch():
             logger.warning("Kill switch is ON - outbound call blocked")
@@ -65,7 +61,8 @@ async def make_outbound_call(
             )
         
         # Check DNC list
-        if db.is_phone_on_dnc_list(request.contact.phone_e164):
+        is_on_dnc = await DNCRepo.is_phone_on_dnc_list(db, request.contact.phone_e164)
+        if is_on_dnc:
             logger.warning(f"Phone {request.contact.phone_e164} is on DNC list")
             return OutboundCallResponse(
                 success=False,
@@ -97,7 +94,7 @@ async def make_outbound_call(
 @router.get("", response_model=CallListResponse)
 async def list_calls(
     params: CallFilterParams = Depends(),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> CallListResponse:
     """
     List call sessions with optional filtering.
@@ -111,33 +108,36 @@ async def list_calls(
     Results are paginated and ordered by creation date (newest first).
     """
     try:
-        # Build query
-        query = db.session.query(CallSessionModel)
-        
-        # Apply filters
-        if params.phone_filter:
-            query = query.filter(CallSessionModel.phone_e164.contains(params.phone_filter))
-        
-        if params.status_filter:
-            query = query.filter(CallSessionModel.status == params.status_filter)
-            
-        if params.direction_filter:
-            query = query.filter(CallSessionModel.direction == params.direction_filter)
-        
-        if params.date_from:
-            query = query.filter(CallSessionModel.created_at >= params.date_from)
-            
-        if params.date_to:
-            query = query.filter(CallSessionModel.created_at <= params.date_to)
+        # Get calls using repository
+        calls = await CallSessionRepo.get_recent_calls(
+            session=db,
+            limit=params.limit,
+            offset=params.offset,
+            phone_filter=params.phone_filter,
+            status_filter=params.status_filter
+        )
         
         # Get total count
-        total = query.count()
+        from sqlalchemy import select, func
+        count_stmt = select(func.count(CallSessionModel.id))
         
-        # Apply pagination and ordering
-        calls = query.order_by(desc(CallSessionModel.created_at)) \
-                     .offset(params.offset) \
-                     .limit(params.limit) \
-                     .all()
+        if params.phone_filter:
+            count_stmt = count_stmt.where(CallSessionModel.phone_e164.contains(params.phone_filter))
+        
+        if params.status_filter:
+            count_stmt = count_stmt.where(CallSessionModel.status == params.status_filter)
+            
+        if params.direction_filter:
+            count_stmt = count_stmt.where(CallSessionModel.direction == params.direction_filter)
+        
+        if params.date_from:
+            count_stmt = count_stmt.where(CallSessionModel.created_at >= params.date_from)
+            
+        if params.date_to:
+            count_stmt = count_stmt.where(CallSessionModel.created_at <= params.date_to)
+        
+        result = await db.execute(count_stmt)
+        total = result.scalar()
         
         # Convert to response models
         call_responses = [CallSessionResponse.model_validate(call) for call in calls]
@@ -156,14 +156,12 @@ async def list_calls(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to list calls: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/stats", response_model=CallStatsResponse)
 async def get_call_stats(
     hours: int = Query(24, ge=1, le=720, description="Hours to look back for statistics"),
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> CallStatsResponse:
     """
     Get call statistics for the specified time period.
@@ -178,56 +176,22 @@ async def get_call_stats(
     - Escalation rate percentage
     """
     try:
-        from sqlalchemy import func
-        from datetime import timedelta
-        
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-        
-        # Get counts
-        total = db.session.query(CallSessionModel).filter(
-            CallSessionModel.created_at >= cutoff
-        ).count()
-        
-        connected = db.session.query(CallSessionModel).filter(
-            and_(
-                CallSessionModel.created_at >= cutoff,
-                CallSessionModel.was_connected == True
-            )
-        ).count()
-        
-        completed = db.session.query(CallSessionModel).filter(
-            and_(
-                CallSessionModel.created_at >= cutoff,
-                CallSessionModel.status == CallStatus.COMPLETED
-            )
-        ).count()
-        
-        failed = db.session.query(CallSessionModel).filter(
-            and_(
-                CallSessionModel.created_at >= cutoff,
-                or_(
-                    CallSessionModel.status == CallStatus.FAILED,
-                    CallSessionModel.status == CallStatus.NO_ANSWER
-                )
-            )
-        ).count()
-        
-        escalated = db.session.query(CallSessionModel).filter(
-            and_(
-                CallSessionModel.created_at >= cutoff,
-                CallSessionModel.escalation_required == True
-            )
-        ).count()
+        # Get stats using repository
+        stats = await CallSessionRepo.get_call_stats(session=db, hours=hours)
         
         # Calculate rates
+        total = stats["total_calls"]
+        connected = stats["connected_calls"]
+        escalated = stats["escalated_calls"]
+        
         connection_rate = (connected / total * 100) if total > 0 else 0.0
         escalation_rate = (escalated / total * 100) if total > 0 else 0.0
         
         return CallStatsResponse(
             total_calls=total,
             connected_calls=connected,
-            completed_calls=completed,
-            failed_calls=failed,
+            completed_calls=stats["completed_calls"],
+            failed_calls=stats["failed_calls"],
             escalated_calls=escalated,
             period_hours=hours,
             connection_rate=round(connection_rate, 2),
@@ -240,14 +204,12 @@ async def get_call_stats(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get call statistics: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/{call_id}", response_model=CallSessionResponse)
 async def get_call_details(
     call_id: UUID,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> CallSessionResponse:
     """
     Get detailed information about a specific call.
@@ -261,7 +223,7 @@ async def get_call_details(
     - Audit trail
     """
     try:
-        call = db.get_call_session_by_id(call_id)
+        call = await CallSessionRepo.get_call_session_by_id(session=db, session_id=call_id)
         
         if not call:
             raise HTTPException(
@@ -279,14 +241,12 @@ async def get_call_details(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get call details: {str(e)}"
         )
-    finally:
-        db.close()
 
 
 @router.get("/by-correlation/{voice_trigger_id}", response_model=CallSessionResponse)
 async def get_call_by_correlation(
     voice_trigger_id: str,
-    db: VoiceAgentDB = Depends(get_db_operations),
+    db: AsyncSession = Depends(get_async_db_session),
 ) -> CallSessionResponse:
     """
     Get call details by correlation ID.
@@ -294,7 +254,7 @@ async def get_call_by_correlation(
     This is useful when you only have the voice_trigger_id from the outbound call response.
     """
     try:
-        call = db.get_call_session(voice_trigger_id)
+        call = await CallSessionRepo.get_call_session(session=db, voice_trigger_id=voice_trigger_id)
         
         if not call:
             raise HTTPException(
@@ -312,7 +272,5 @@ async def get_call_by_correlation(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get call details: {str(e)}"
         )
-    finally:
-        db.close()
 
 

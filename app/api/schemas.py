@@ -76,16 +76,9 @@ class ContactInfo(BaseModel):
     timezone: str = Field("UTC", description="Timezone for call window")
 
 
-class CallPolicy(BaseModel):
-    """Call policy configuration."""
-    # Simplified policy - retry logic removed
-    context: Dict[str, Any] = Field(default_factory=dict, description="Additional policy context")
-
-
 class OutboundCallRequest(BaseModel):
     """Request to initiate an outbound call."""
     contact: ContactInfo
-    policy: CallPolicy = Field(default_factory=CallPolicy)
     context: Dict[str, Any] = Field(default_factory=dict, description="Additional context for the call")
     sip_trunk_id: Optional[str] = Field(None, description="SIP trunk ID (uses default if not provided)")
     skip_validation: bool = Field(False, description="Skip call window validation")
@@ -99,11 +92,6 @@ class OutboundCallRequest(BaseModel):
                     "call_window_start": "09:00",
                     "call_window_end": "17:00",
                     "timezone": "America/New_York"
-                },
-                "policy": {
-                    "max_attempts": 3,
-                    "retry_interval_minutes": 60,
-                    "timebox_hours": 48
                 },
                 "context": {
                     "org_name": "Business Support",
