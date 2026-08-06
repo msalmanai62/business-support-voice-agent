@@ -9,17 +9,26 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List
 from uuid import UUID
 
-from sqlalchemy import desc, and_, or_, select, func, case, update, delete
+from sqlalchemy import desc, or_, select, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
 
 from voice_agent.models import (
-    CallSession, AuditLog, DNCList, KnowledgeDocument, 
+    CallSession, AuditLog, DNCList, KnowledgeDocument,
     KnowledgeChunk, RAGQuery, SystemConfig,
-    CallStatus, CallDirection
+    CallStatus, CallDirection, CallChannel
 )
 
 logger = logging.getLogger(__name__)
+
+# Statuses that represent a specific, already-determined terminal outcome.
+# complete_call() will not blindly overwrite these with a generic COMPLETED/
+# FAILED status computed at the very end of the call -- e.g. a call correctly
+# marked NO_ANSWER after a ring timeout should stay NO_ANSWER, not COMPLETED.
+_SPECIFIC_TERMINAL_STATUSES = {
+    CallStatus.NO_ANSWER,
+    CallStatus.DNC_BLOCKED,
+    CallStatus.POLICY_BLOCKED,
+}
 
 
 # ============== Call Session Repository ==============
@@ -31,12 +40,10 @@ class CallSessionRepo:
         session: AsyncSession,
         voice_trigger_id: str,
         direction: CallDirection,
-        phone_e164: str,
+        channel: CallChannel,
+        phone_e164: Optional[str] = None,
         contact_name: Optional[str] = None,
         sip_trunk_id: Optional[str] = None,
-        call_window_start: Optional[str] = None,
-        call_window_end: Optional[str] = None,
-        timezone_str: str = "UTC",
         context: Optional[Dict[str, Any]] = None,
         room_name: Optional[str] = None
     ) -> CallSession:
@@ -44,19 +51,17 @@ class CallSessionRepo:
         session_obj = CallSession(
             voice_trigger_id=voice_trigger_id,
             direction=direction,
+            channel=channel,
             phone_e164=phone_e164,
             contact_name=contact_name,
             sip_trunk_id=sip_trunk_id,
-            call_window_start=call_window_start,
-            call_window_end=call_window_end,
-            timezone=timezone_str,
             context=context or {},
             room_name=room_name,
             status=CallStatus.INITIATED
         )
         session.add(session_obj)
         await session.flush()
-        logger.info(f"Created call session: {voice_trigger_id}")
+        logger.info(f"Created call session: {voice_trigger_id} (channel={channel.value})")
         return session_obj
 
     @staticmethod
@@ -117,24 +122,70 @@ class CallSessionRepo:
         return True
 
     @staticmethod
+    async def update_call_channel(
+        session: AsyncSession,
+        voice_trigger_id: str,
+        channel: CallChannel
+    ) -> bool:
+        """
+        Persist the runtime-detected call channel (phone vs. web). Used when
+        the channel could only be determined after connecting to the room
+        (inbound calls / web sessions), so it's set separately from creation.
+        """
+        session_obj = await CallSessionRepo.get_call_session(session, voice_trigger_id)
+        if not session_obj:
+            logger.warning(f"Call session not found: {voice_trigger_id}")
+            return False
+
+        if session_obj.channel != channel:
+            logger.info(
+                f"Call {voice_trigger_id} channel resolved to {channel.value} "
+                f"(was {session_obj.channel.value})"
+            )
+            session_obj.channel = channel
+            await session.flush()
+
+        return True
+
+    @staticmethod
     async def complete_call(
         session: AsyncSession,
         voice_trigger_id: str,
         transcript: Optional[str] = None,
         recording_url: Optional[str] = None,
         duration_seconds: Optional[int] = None,
-        voicemail_left: bool = False,
         was_transferred: bool = False,
         escalation_required: bool = False,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        final_status: Optional[CallStatus] = None,
     ) -> bool:
-        """Complete a call with final details."""
+        """
+        Complete a call with final details.
+
+        `final_status` lets the caller state the outcome explicitly
+        (COMPLETED / FAILED). If the session already carries a more specific
+        terminal status (e.g. NO_ANSWER from a ring timeout, DNC_BLOCKED),
+        that status is preserved instead of being overwritten with a generic
+        FAILED -- but an explicit COMPLETED always wins, since it means the
+        call did go through.
+        """
         session_obj = await CallSessionRepo.get_call_session(session, voice_trigger_id)
         if not session_obj:
             logger.warning(f"Call session not found: {voice_trigger_id}")
             return False
 
-        session_obj.status = CallStatus.COMPLETED
+        resolved_status = final_status if final_status is not None else CallStatus.COMPLETED
+        if (
+            resolved_status == CallStatus.FAILED
+            and session_obj.status in _SPECIFIC_TERMINAL_STATUSES
+        ):
+            logger.info(
+                f"Preserving specific terminal status {session_obj.status.value} "
+                f"for call {voice_trigger_id} instead of generic FAILED"
+            )
+        else:
+            session_obj.status = resolved_status
+
         session_obj.ended_at = datetime.now(timezone.utc)
 
         if transcript:
@@ -144,10 +195,9 @@ class CallSessionRepo:
         if recording_url:
             session_obj.recording_url = recording_url
 
-        if duration_seconds:
+        if duration_seconds is not None:
             session_obj.duration_seconds = duration_seconds
 
-        session_obj.voicemail_left = voicemail_left
         session_obj.was_transferred = was_transferred
         session_obj.escalation_required = escalation_required
 
@@ -155,7 +205,7 @@ class CallSessionRepo:
             session_obj.notes = notes if not session_obj.notes else f"{session_obj.notes}\n{notes}"
 
         await session.flush()
-        logger.info(f"Completed call {voice_trigger_id}")
+        logger.info(f"Completed call {voice_trigger_id} with status {session_obj.status.value}")
         return True
 
     @staticmethod
@@ -164,7 +214,8 @@ class CallSessionRepo:
         limit: int = 10,
         offset: int = 0,
         phone_filter: Optional[str] = None,
-        status_filter: Optional[CallStatus] = None
+        status_filter: Optional[CallStatus] = None,
+        channel_filter: Optional[CallChannel] = None,
     ) -> List[CallSession]:
         """Get recent calls with optional filters."""
         stmt = select(CallSession)
@@ -175,6 +226,9 @@ class CallSessionRepo:
         if status_filter:
             stmt = stmt.where(CallSession.status == status_filter)
 
+        if channel_filter:
+            stmt = stmt.where(CallSession.channel == channel_filter)
+
         stmt = stmt.order_by(desc(CallSession.created_at)).offset(offset).limit(limit)
         result = await session.execute(stmt)
         return result.scalars().all()
@@ -184,7 +238,7 @@ class CallSessionRepo:
         session: AsyncSession,
         hours: int = 24
     ) -> Dict[str, Any]:
-        """Get call statistics for the last N hours using optimized single query."""
+        """Get call statistics for the last N hours using a single aggregate query."""
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
         stmt = select(
@@ -195,7 +249,11 @@ class CallSessionRepo:
                 (or_(CallSession.status == CallStatus.FAILED, CallSession.status == CallStatus.NO_ANSWER), 1),
                 else_=0
             )).label('failed'),
-            func.sum(case((CallSession.escalation_required == True, 1), else_=0)).label('escalated')
+            func.sum(case((CallSession.status == CallStatus.DNC_BLOCKED, 1), else_=0)).label('dnc_blocked'),
+            func.sum(case((CallSession.escalation_required == True, 1), else_=0)).label('escalated'),
+            func.sum(case((CallSession.was_transferred == True, 1), else_=0)).label('transferred'),
+            func.sum(case((CallSession.channel == CallChannel.PHONE, 1), else_=0)).label('phone_calls'),
+            func.sum(case((CallSession.channel == CallChannel.WEB, 1), else_=0)).label('web_calls'),
         ).where(CallSession.created_at >= cutoff)
 
         result = await session.execute(stmt)
@@ -206,7 +264,11 @@ class CallSessionRepo:
             "connected_calls": stats.connected or 0,
             "completed_calls": stats.completed or 0,
             "failed_calls": stats.failed or 0,
+            "dnc_blocked_calls": stats.dnc_blocked or 0,
             "escalated_calls": stats.escalated or 0,
+            "transferred_calls": stats.transferred or 0,
+            "phone_calls": stats.phone_calls or 0,
+            "web_calls": stats.web_calls or 0,
             "period_hours": hours
         }
 
@@ -279,7 +341,15 @@ class DNCRepo:
 
 # ============== Audit Log Repository ==============
 class AuditLogRepo:
-    """Stateless CRUD helpers for Audit Logs (commit handled externally)."""
+    """
+    Stateless CRUD helpers for Audit Logs (commit handled externally).
+
+    This is the primary event-logging mechanism for the voice agent: every
+    meaningful call-lifecycle transition (DNC checks, channel detection,
+    transfer attempts/outcomes, escalation flags, ring timeouts, completion)
+    should be written here so the full history of a call can be reconstructed
+    from the database alone.
+    """
 
     @staticmethod
     async def log_audit_event(
@@ -432,7 +502,7 @@ class KnowledgeDocumentRepo:
             )
             for i, chunk in enumerate(chunks)
         ]
-        
+
         session.add_all(db_chunks)
         await session.flush()
         return db_chunks

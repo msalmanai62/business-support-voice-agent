@@ -1,119 +1,142 @@
 """
-Call Transfer Tool
-Enables transferring calls to human agents via SIP transfer
+Call Transfer & Channel Detection Utilities
+
+Shared helpers for:
+  1. Detecting whether the current room participant is on telephony (SIP) or
+     web (WebRTC/browser) -- used both for persisting the call channel and
+     for deciding whether a live transfer is even possible.
+  2. Transferring an active telephony call to a human agent via SIP REFER.
+
+Web/WebRTC callers have no SIP leg, so there is nothing to REFER -- live
+transfer is a telephony-only capability. For web sessions, callers are told
+transfer isn't available in-session and the call is flagged for human
+follow-up (escalation) instead.
 """
 
 import logging
-from typing import Optional
 from dataclasses import dataclass
+from typing import Optional
 
-from livekit import api
-from livekit.protocol.sip import SIPMediaEncryption
+from livekit import api, rtc
+from livekit.agents import JobContext, AgentSession
+
+from voice_agent.models import CallChannel
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class TransferConfig:
-    """Configuration for call transfer"""
-    destination_number: str
-    destination_name: Optional[str] = None
-    transfer_message: str = "Please hold while I transfer you to a representative."
-    wait_for_answer: bool = True
-    timeout_seconds: int = 30
-
-
-async def transfer_call(
-    ctx,
-    config: TransferConfig,
-    livekit_api_key: str,
-    livekit_api_secret: str,
-    livekit_url: str
-) -> dict:
+def find_sip_participant(room: rtc.Room) -> Optional[rtc.RemoteParticipant]:
     """
-    Transfer an active call to a human agent.
-    
-    Args:
-        ctx: JobContext or room context
-        config: Transfer configuration
-        livekit_api_key: LiveKit API key
-        livekit_api_secret: LiveKit API secret
-        livekit_url: LiveKit URL
-        
-    Returns:
-        Dict with transfer result
-    """
-    try:
-        # Initialize LiveKit API
-        lk_api = api.LiveKitAPI(
-            url=livekit_url,
-            api_key=livekit_api_key,
-            api_secret=livekit_api_secret
-        )
-        
-        room_name = ctx.room.name
-        
-        logger.info(f"Transferring call from room {room_name} to {config.destination_number}")
-        
-        # Transfer the SIP participant
-        # Format transfer_to as tel: URI as required by LiveKit
-        transfer_to_uri = f"tel:{config.destination_number}"
-        
-        transfer_request = api.TransferSIPParticipantRequest(
-            room_name=room_name,
-            participant_identity=ctx.room.name,  # The phone number participant
-            transfer_to=transfer_to_uri,
-            # Optional: play dial tone or message
-            play_dialtone=True,
-        )
-        
-        # Execute transfer
-        response = await lk_api.sip.transfer_sip_participant(transfer_request)
-        
-        logger.info(f"Transfer initiated: {response}")
-        
-        await lk_api.aclose()
-        
-        return {
-            "success": True,
-            "transfer_to": config.destination_number,
-            "room_name": room_name,
-            "message": config.transfer_message
-        }
-        
-    except api.TwirpError as e:
-        logger.error(f"Transfer failed (TwirpError): {e.message}")
-        return {
-            "success": False,
-            "error": f"Transfer failed: {e.message}",
-            "transfer_to": config.destination_number
-        }
-        
-    except Exception as e:
-        logger.error(f"Transfer failed: {e}")
-        return {
-            "success": False,
-            "error": str(e),
-            "transfer_to": config.destination_number
-        }
+    Return the active SIP participant in the room, if any.
 
-
-async def transfer_call_with_fallback(
-    ctx,
-    config: TransferConfig,
-    fallback_message: str,
-    livekit_api_key: str,
-    livekit_api_secret: str,
-    livekit_url: str
-) -> dict:
+    A SIP participant is only present for telephony calls (an inbound caller
+    who dialed in through a SIP trunk, or an outbound callee we dialed out
+    to). Browser/WebRTC callers show up with PARTICIPANT_KIND_STANDARD
+    instead, so their absence is what tells us this is a web session.
     """
-    Transfer call with fallback message on failure
-    """
-    result = await transfer_call(
-        ctx, config, livekit_api_key, livekit_api_secret, livekit_url
+    return next(
+        (
+            p for p in room.remote_participants.values()
+            if p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+        ),
+        None,
     )
-    
-    if not result["success"]:
-        result["fallback_message"] = fallback_message
-    
-    return result
+
+
+def detect_call_channel(room: rtc.Room) -> CallChannel:
+    """
+    Infer whether the current room participant is on phone or web.
+
+    This is a runtime check against actual room state rather than trusting
+    dispatch metadata, since metadata can be missing, stale, or simply wrong.
+    """
+    return CallChannel.PHONE if find_sip_participant(room) is not None else CallChannel.WEB
+
+
+@dataclass
+class TransferOutcome:
+    """Result of a transfer attempt."""
+    success: bool
+    channel: CallChannel
+    reason: Optional[str] = None            # machine-readable failure reason, for logging
+    message_to_speak: Optional[str] = None  # what the agent should tell the customer on failure
+
+
+async def transfer_to_human(
+    ctx: JobContext,
+    session: AgentSession,
+    transfer_number: str,
+    transfer_message: str,
+) -> TransferOutcome:
+    """
+    Attempt to transfer the active call to a human agent.
+
+    Telephony calls are transferred via a SIP REFER against the caller's SIP
+    participant. Web/WebRTC callers have no SIP leg to REFER, so this always
+    fails fast for them with a clear, actionable reason rather than trying
+    (and silently failing) a SIP operation that could never succeed.
+    """
+    sip_participant = find_sip_participant(ctx.room)
+
+    if sip_participant is None:
+        logger.info("Transfer requested but no SIP participant is present -- web session")
+        return TransferOutcome(
+            success=False,
+            channel=CallChannel.WEB,
+            reason="live_transfer_unavailable_on_web",
+            message_to_speak=(
+                "I'm not able to connect you to a live representative in this chat. "
+                "I've flagged this conversation so a member of our team can follow up with you directly."
+            ),
+        )
+
+    if not transfer_number:
+        logger.warning("Transfer requested but no transfer number is configured")
+        return TransferOutcome(
+            success=False,
+            channel=CallChannel.PHONE,
+            reason="transfer_number_not_configured",
+            message_to_speak=(
+                "Transfer isn't available right now. Let me take your information and "
+                "have someone call you back."
+            ),
+        )
+
+    # Speak the transfer message and let it finish before the SIP REFER fires,
+    # otherwise the caller can be transferred mid-sentence.
+    await session.generate_reply(instructions=transfer_message)
+
+    try:
+        await ctx.api.sip.transfer_sip_participant(
+            api.TransferSIPParticipantRequest(
+                room_name=ctx.room.name,
+                participant_identity=sip_participant.identity,
+                transfer_to=f"tel:{transfer_number}",
+                play_dialtone=False,
+            )
+        )
+        logger.info(f"SIP transfer succeeded for participant {sip_participant.identity}")
+        return TransferOutcome(success=True, channel=CallChannel.PHONE)
+
+    except api.TwirpError as e:
+        logger.error(f"SIP transfer failed (TwirpError): {e.message}")
+        return TransferOutcome(
+            success=False,
+            channel=CallChannel.PHONE,
+            reason=f"twirp_error: {e.message}",
+            message_to_speak=(
+                "I'm having trouble connecting you to a representative. "
+                "Let me take your information and have someone call you back."
+            ),
+        )
+    except Exception as e:
+        logger.error(f"SIP transfer failed: {e}")
+        return TransferOutcome(
+            success=False,
+            channel=CallChannel.PHONE,
+            reason=f"error: {e}",
+            message_to_speak=(
+                "I'm having trouble connecting you to a representative. "
+                "Let me take your information and have someone call you back."
+            ),
+        )

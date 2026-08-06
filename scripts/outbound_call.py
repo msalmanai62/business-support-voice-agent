@@ -50,9 +50,6 @@ def create_voice_trigger(
     phone_number: str,
     contact_name: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
-    call_window_start: Optional[str] = None,
-    call_window_end: Optional[str] = None,
-    timezone: str = "America/New_York",
     sip_trunk_id: Optional[str] = None
 ) -> VoiceTrigger:
     """Create a voice trigger for outbound call"""
@@ -60,10 +57,7 @@ def create_voice_trigger(
     trigger = VoiceTrigger(
         contact=ContactInfo(
             phone_e164=phone_number,
-            name=contact_name,
-            call_window_start=call_window_start,
-            call_window_end=call_window_end,
-            timezone=timezone
+            name=contact_name
         ),
         sip_trunk_id=sip_trunk_id or SIP_TRUNK_ID,
         context=context or {
@@ -112,10 +106,6 @@ async def initiate_outbound_call_async(
     phone_number: str,
     contact_name: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
-    call_window_start: Optional[str] = None,
-    call_window_end: Optional[str] = None,
-    timezone: str = "America/New_York",
-    skip_validation: bool = False
 ) -> Dict[str, Any]:
     """
     Initiate an outbound call
@@ -134,7 +124,7 @@ async def initiate_outbound_call_async(
     """
     
     # Check kill switch
-    if check_kill_switch():
+    if await check_kill_switch():
         logger.warning("Kill switch is ON - call blocked")
         return {
             "success": False,
@@ -158,61 +148,20 @@ async def initiate_outbound_call_async(
         phone_number=phone_number,
         contact_name=contact_name,
         context=context,
-        call_window_start=call_window_start,
-        call_window_end=call_window_end,
-        timezone=timezone
     )
-    
-    # Validate call window (unless skipped)
-    if not skip_validation and (call_window_start and call_window_end):
-        window_validation = validate_call_window(
-            call_window_start, call_window_end, timezone
-        )
-        if not window_validation['allowed']:
-            logger.info(f"Outside call window: {window_validation['reason']}")
-            
-            # Create postponed session
-            async with get_async_db_session() as db:
-                session = await CallSessionRepo.create_call_session(
-                    session=db,
-                    voice_trigger_id=trigger.voice_trigger_id,
-                    direction=CallDirection.OUTBOUND,
-                    phone_e164=phone_number,
-                    contact_name=contact_name,
-                    sip_trunk_id=trigger.sip_trunk_id,
-                    call_window_start=call_window_start,
-                    call_window_end=call_window_end,
-                    timezone_str=timezone,
-                    context=context
-                )
-                await CallSessionRepo.update_call_status(
-                    session=db,
-                    voice_trigger_id=trigger.voice_trigger_id,
-                    status=CallStatus.POSTPONED,
-                    notes=f"Outside call window: {window_validation['reason']}"
-                )
-            
-            return {
-                "success": False,
-                "error": f"Outside call window: {window_validation['reason']}",
-                "voice_trigger_id": trigger.voice_trigger_id,
-                "status": "postponed"
-            }
-    
+
     # Create call session
     room_name = generate_room_name()
     try:
         async with get_async_db_session() as db:
             session = await CallSessionRepo.create_call_session(
                 session=db,
+                channel="phone",
                 voice_trigger_id=trigger.voice_trigger_id,
                 direction=CallDirection.OUTBOUND,
                 phone_e164=phone_number,
                 contact_name=contact_name,
                 sip_trunk_id=trigger.sip_trunk_id,
-                call_window_start=call_window_start,
-                call_window_end=call_window_end,
-                timezone_str=timezone,
                 context=context,
                 room_name=room_name
             )
@@ -267,7 +216,7 @@ async def initiate_outbound_call_async(
                     status=CallStatus.FAILED,
                     notes="Failed to dispatch agent job"
                 )
-            
+
             return {
                 "success": False,
                 "status": "failed",
@@ -314,12 +263,7 @@ def main():
     parser.add_argument("phone", help="Phone number in E.164 format (e.g., +15551234567)")
     parser.add_argument("--name", help="Contact name")
     parser.add_argument("--org", help="Organization name")
-    parser.add_argument("--callback", help="Callback number")
-    parser.add_argument("--window-start", help="Call window start (HH:MM)")
-    parser.add_argument("--window-end", help="Call window end (HH:MM)")
-    parser.add_argument("--timezone", default="America/New_York", help="Timezone (default: America/New_York)")
-    parser.add_argument("--skip-validation", action="store_true", help="Skip policy validation")
-    
+    parser.add_argument("--callback", help="Callback number")    
     args = parser.parse_args()
     
     # Build context
@@ -332,14 +276,8 @@ def main():
     # Make call
     result = initiate_outbound_call(
         phone_number=args.phone,
-        contact_name=args.name,
-        context=context if context else None,
-        call_window_start=args.window_start,
-        call_window_end=args.window_end,
-        timezone=args.timezone,
-        skip_validation=args.skip_validation
+        contact_name=args.name
     )
-    
     # Print result
     print(json.dumps(result, indent=2, default=str))
     

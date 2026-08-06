@@ -5,9 +5,9 @@ Database Configuration and Async Session Management
 import os
 import logging
 from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncGenerator, Generator, Optional
+from typing import AsyncGenerator, Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import QueuePool
@@ -23,14 +23,14 @@ def get_database_url() -> str:
     url = os.environ.get("DATABASE_URL")
     if url:
         return url
-    
+
     # Build from individual components
     user = os.environ.get("DB_USER", "voice_agent")
     password = os.environ.get("DB_PASSWORD", "voice_agent")
     host = os.environ.get("DB_HOST", "localhost")
     port = os.environ.get("DB_PORT", "5433")
     database = os.environ.get("DB_NAME", "voice_agent")
-    
+
     return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
@@ -54,7 +54,7 @@ async_engine = create_async_engine(
     pool_use_lifo=True,        # Use LIFO for better connection reuse
     echo=os.environ.get("SQLALCHEMY_ECHO", "false").lower() == "true",
     connect_args={
-        "connect_timeout": 10,
+        "timeout": 10,
         "command_timeout": 30,
     }
 )
@@ -84,8 +84,8 @@ sync_engine = create_engine(
 
 # Sync session factory
 SessionLocal = sessionmaker(
-    autocommit=False, 
-    autoflush=False, 
+    autocommit=False,
+    autoflush=False,
     bind=sync_engine
 )
 
@@ -182,7 +182,9 @@ async def health_check_async() -> bool:
     """Check if async database connection is healthy"""
     try:
         async with AsyncSessionLocal() as session:
-            await session.execute("SELECT 1")
+            # SQLAlchemy 1.4+/2.0 requires raw SQL to be wrapped in text();
+            # a bare string here raises ObjectNotExecutableError.
+            await session.execute(text("SELECT 1"))
         return True
     except Exception as e:
         logger.error(f"Database health check failed: {e}")
@@ -193,7 +195,7 @@ def health_check() -> bool:
     """Check if sync database connection is healthy"""
     try:
         with SessionLocal() as session:
-            session.execute("SELECT 1")
+            session.execute(text("SELECT 1"))
         return True
     except Exception as e:
         logger.error(f"Database health check failed: {e}")

@@ -82,7 +82,7 @@ _vector_stores = {}
 
 async def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
     """
-    Get or create a Pinecone vector store for the tenant/source tag (async/non-blocking).
+    Get or create the shared Pinecone vector store (async/non-blocking).
     Caches the store so the same instance is reused within a process.
     """
     namespace = "default"
