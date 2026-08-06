@@ -87,20 +87,20 @@ def process_retry(session) -> dict:
     should_retry, reason = should_retry_session(session)
     
     if not should_retry:
-        logger.info(f"Skipping retry for {session.correlation_id}: {reason}")
+        logger.info(f"Skipping retry for {session.voice_trigger_id}: {reason}")
         return {
             "success": False,
-            "correlation_id": session.correlation_id,
+            "voice_trigger_id": session.voice_trigger_id,
             "reason": reason
         }
     
     # Build context from existing session
     context = session.context or {}
     
-    logger.info(f"Retrying call {session.correlation_id} (attempt {session.attempt_number + 1}/{session.max_attempts})")
+    logger.info(f"Retrying call {session.voice_trigger_id} (attempt {session.attempt_number + 1}/{session.max_attempts})")
     
     # Initiate new call with incremented attempt number
-    # Note: This creates a new correlation_id, but references the original
+    # Note: This creates a new voice_trigger_id, but references the original
     result = initiate_outbound_call(
         phone_number=session.phone_e164,
         contact_name=session.contact_name,
@@ -122,9 +122,9 @@ def process_retry(session) -> dict:
             # Log retry
             db.log_audit_event(
                 event_type="CALL_RETRY_INITIATED",
-                correlation_id=session.correlation_id,
+                voice_trigger_id=session.voice_trigger_id,
                 details={
-                    "new_correlation_id": result["correlation_id"],
+                    "new_voice_trigger_id": result["voice_trigger_id"],
                     "attempt_number": session.attempt_number,
                     "room_name": result.get("room_name")
                 }

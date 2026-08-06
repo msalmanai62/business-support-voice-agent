@@ -35,21 +35,6 @@ class CallStatus(str, Enum):
     POSTPONED = "postponed"
 
 
-class Disposition(str, Enum):
-    RESOLVED = "resolved"
-    TRANSFERRED_TO_HUMAN = "transferred_to_human"
-    ESCALATION_REQUIRED = "escalation_required"
-    CALLBACK_SCHEDULED = "callback_scheduled"
-    INFORMATION_PROVIDED = "information_provided"
-    VOICEMAIL_LEFT = "voicemail_left"
-    NO_ANSWER = "no_answer"
-    CALL_FAILED = "call_failed"
-    WRONG_NUMBER = "wrong_number"
-    DECLINE = "decline"
-    NO_RESPONSE = "no_response"
-    DNC_REQUESTED = "dnc_requested"
-
-
 class DocumentType(str, Enum):
     PDF = "pdf"
     TXT = "txt"
@@ -93,9 +78,8 @@ class ContactInfo(BaseModel):
 
 class CallPolicy(BaseModel):
     """Call policy configuration."""
-    max_attempts: int = Field(3, ge=1, le=10, description="Maximum number of call attempts")
-    retry_interval_minutes: int = Field(60, ge=5, le=1440, description="Minutes between retries")
-    timebox_hours: int = Field(48, ge=1, le=168, description="Hours from first attempt to stop retrying")
+    # Simplified policy - retry logic removed
+    context: Dict[str, Any] = Field(default_factory=dict, description="Additional policy context")
 
 
 class OutboundCallRequest(BaseModel):
@@ -133,7 +117,7 @@ class OutboundCallRequest(BaseModel):
 class OutboundCallResponse(BaseModel):
     """Response from initiating an outbound call."""
     success: bool
-    correlation_id: Optional[str] = None
+    voice_trigger_id: Optional[str] = None
     job_id: Optional[str] = None
     room_name: Optional[str] = None
     status: str
@@ -145,16 +129,13 @@ class CallSessionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     
     id: UUID
-    correlation_id: str
+    voice_trigger_id: str
     direction: CallDirection
     status: CallStatus
-    disposition: Optional[Disposition] = None
     phone_e164: str
     contact_name: Optional[str] = None
     sip_trunk_id: Optional[str] = None
     room_name: Optional[str] = None
-    max_attempts: int
-    attempt_number: int
     duration_seconds: Optional[int] = None
     was_connected: bool
     voicemail_left: bool
@@ -198,7 +179,6 @@ class CallFilterParams(PaginationParams):
     """Filter parameters for listing calls."""
     phone_filter: Optional[str] = Field(None, description="Filter by phone number (partial match)")
     status_filter: Optional[CallStatus] = Field(None, description="Filter by call status")
-    disposition_filter: Optional[Disposition] = Field(None, description="Filter by disposition")
     direction_filter: Optional[CallDirection] = Field(None, description="Filter by call direction")
     date_from: Optional[datetime] = Field(None, description="Filter calls from this date")
     date_to: Optional[datetime] = Field(None, description="Filter calls to this date")
@@ -212,7 +192,7 @@ class AuditLogResponse(BaseModel):
     
     id: UUID
     event_type: str
-    correlation_id: Optional[str] = None
+    voice_trigger_id: Optional[str] = None
     details: Dict[str, Any]
     created_at: datetime
     call_session_id: Optional[UUID] = None
@@ -220,7 +200,7 @@ class AuditLogResponse(BaseModel):
 
 class AuditLogFilter(PaginationParams):
     """Filter parameters for audit logs."""
-    correlation_id: Optional[str] = Field(None, description="Filter by correlation ID")
+    voice_trigger_id: Optional[str] = Field(None, description="Filter by correlation ID")
     event_type: Optional[str] = Field(None, description="Filter by event type")
     date_from: Optional[datetime] = Field(None, description="Filter logs from this date")
     date_to: Optional[datetime] = Field(None, description="Filter logs to this date")

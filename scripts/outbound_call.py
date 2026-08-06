@@ -18,11 +18,11 @@ from dotenv import load_dotenv
 
 from voice_agent.models import (
     VoiceTrigger, ContactInfo, CallPolicy, 
-    CallDirection, CallStatus, Disposition
+    CallDirection, CallStatus
 )
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.redis_client import check_kill_switch
-from voice_agent.call_policy import validate_call_window, should_make_call
+from voice_agent.call_policy import validate_call_window
 
 # Setup logging
 logging.basicConfig(
@@ -53,7 +53,6 @@ def create_voice_trigger(
     call_window_start: Optional[str] = None,
     call_window_end: Optional[str] = None,
     timezone: str = "America/New_York",
-    max_attempts: int = 3,
     sip_trunk_id: Optional[str] = None
 ) -> VoiceTrigger:
     """Create a voice trigger for outbound call"""
@@ -66,13 +65,8 @@ def create_voice_trigger(
             call_window_end=call_window_end,
             timezone=timezone
         ),
-        policy=CallPolicy(
-            max_attempts=max_attempts,
-            retry_interval_minutes=60,
-            timebox_hours=48
-        ),
+        policy=CallPolicy(),
         sip_trunk_id=sip_trunk_id or SIP_TRUNK_ID,
-        attempt_number=1,
         context=context or {
             "org_name": os.environ.get("ORG_NAME", "Business Support"),
             "callback_number": os.environ.get("CALLBACK_NUMBER", ""),
@@ -146,7 +140,7 @@ async def initiate_outbound_call_async(
         return {
             "success": False,
             "error": "Agent is disabled via kill switch",
-            "correlation_id": None
+            "voice_trigger_id": None
         }
     
     # Check DNC list
@@ -156,7 +150,7 @@ async def initiate_outbound_call_async(
             return {
                 "success": False,
                 "error": "Phone number is on Do Not Call list",
-                "correlation_id": None
+                "voice_trigger_id": None
             }
     
     # Create voice trigger
@@ -180,7 +174,7 @@ async def initiate_outbound_call_async(
             # Create postponed session
             with VoiceAgentDB() as db:
                 session = db.create_call_session(
-                    correlation_id=trigger.correlation_id,
+                    voice_trigger_id=trigger.voice_trigger_id,
                     direction=CallDirection.OUTBOUND,
                     phone_e164=phone_number,
                     contact_name=contact_name,
@@ -191,7 +185,7 @@ async def initiate_outbound_call_async(
                     context=context
                 )
                 db.update_call_status(
-                    correlation_id=trigger.correlation_id,
+                    voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.POSTPONED,
                     notes=f"Outside call window: {window_validation['reason']}"
                 )
@@ -199,7 +193,7 @@ async def initiate_outbound_call_async(
             return {
                 "success": False,
                 "error": f"Outside call window: {window_validation['reason']}",
-                "correlation_id": trigger.correlation_id,
+                "voice_trigger_id": trigger.voice_trigger_id,
                 "status": "postponed"
             }
     
@@ -208,7 +202,7 @@ async def initiate_outbound_call_async(
     try:
         with VoiceAgentDB() as db:
             session = db.create_call_session(
-                correlation_id=trigger.correlation_id,
+                voice_trigger_id=trigger.voice_trigger_id,
                 direction=CallDirection.OUTBOUND,
                 phone_e164=phone_number,
                 contact_name=contact_name,
@@ -222,7 +216,7 @@ async def initiate_outbound_call_async(
 
             db.log_audit_event(
                 event_type="CALL_INITIATED",
-                correlation_id=trigger.correlation_id,
+                voice_trigger_id=trigger.voice_trigger_id,
                 details={
                     "phone_e164": phone_number,
                     "sip_trunk_id": trigger.sip_trunk_id,
@@ -234,7 +228,7 @@ async def initiate_outbound_call_async(
         return {
             "success": False,
             "error": f"Database error: {str(e)}",
-            "correlation_id": trigger.correlation_id
+            "voice_trigger_id": trigger.voice_trigger_id
         }
 
     # Dispatch agent job
@@ -242,18 +236,18 @@ async def initiate_outbound_call_async(
         job_id = await dispatch_agent_job(trigger, room_name)
         
         if job_id:
-            logger.info(f"Call initiated successfully: {trigger.correlation_id}")
+            logger.info(f"Call initiated successfully: {trigger.voice_trigger_id}")
             
             with VoiceAgentDB() as db:
                 db.update_call_status(
-                    correlation_id=trigger.correlation_id,
+                    voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.INITIATED,
                     notes=f"Job ID: {job_id}, Room: {room_name}"
                 )
             
             return {
                 "success": True,
-                "correlation_id": trigger.correlation_id,
+                "voice_trigger_id": trigger.voice_trigger_id,
                 "job_id": job_id,
                 "room_name": room_name,
                 "status": "initiated"
@@ -263,7 +257,7 @@ async def initiate_outbound_call_async(
             
             with VoiceAgentDB() as db:
                 db.update_call_status(
-                    correlation_id=trigger.correlation_id,
+                    voice_trigger_id=trigger.voice_trigger_id,
                     status=CallStatus.FAILED,
                     notes="Failed to dispatch agent job"
                 )
@@ -272,7 +266,7 @@ async def initiate_outbound_call_async(
                 "success": False,
                 "status": "failed",
                 "error": "Failed to dispatch agent job",
-                "correlation_id": trigger.correlation_id
+                "voice_trigger_id": trigger.voice_trigger_id
             }
             
     except Exception as e:
@@ -280,7 +274,7 @@ async def initiate_outbound_call_async(
         
         with VoiceAgentDB() as db:
             db.update_call_status(
-                correlation_id=trigger.correlation_id,
+                voice_trigger_id=trigger.voice_trigger_id,
                 status=CallStatus.FAILED,
                 notes=f"Dispatch error: {str(e)}"
             )
@@ -289,7 +283,7 @@ async def initiate_outbound_call_async(
             "success": False,
             "status": "error",
             "error": str(e),
-            "correlation_id": trigger.correlation_id
+            "voice_trigger_id": trigger.voice_trigger_id
         }
 
 

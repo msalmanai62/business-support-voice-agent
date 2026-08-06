@@ -76,15 +76,9 @@ def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
             raise
 
 
-def _build_namespace(tenant_id: str, source_tag: Optional[str] = None) -> str:
-    """Build namespace for vector store isolation"""
-    if source_tag:
-        return f"{tenant_id}:{source_tag}"
-    return tenant_id
-
 
 @lru_cache(maxsize=32)
-def get_vector_store(tenant_id: str, source_tag: Optional[str] = None) -> PineconeVectorStore:
+def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
     """
     Get or create a Pinecone vector store for the tenant/source tag.
     Uses lru_cache so the same instance is reused within a process.
@@ -102,7 +96,7 @@ def get_vector_store(tenant_id: str, source_tag: Optional[str] = None) -> Pineco
         task_type="SEMANTIC_SIMILARITY"
     )
     
-    namespace = _build_namespace(tenant_id, "codingtron")
+    namespace = "default"
     
     vector_store = PineconeVectorStore(
         embedding=embeddings,
@@ -149,7 +143,6 @@ def compute_content_hash(content: str) -> str:
 
 
 async def ingest_documents(
-    tenant_id: str,
     sources: List[str],
     source_tag: str = "uploaded_document",
     metadata: Optional[Dict[str, Any]] = None
@@ -158,7 +151,6 @@ async def ingest_documents(
     Ingest documents into the knowledge base.
     
     Args:
-        tenant_id: Unique identifier for the tenant
         sources: List of file paths to ingest
         source_tag: Tag to identify the source type of documents
         metadata: Additional metadata to attach to documents
@@ -202,7 +194,6 @@ async def ingest_documents(
                 doc.metadata.update({
                     "source": src,
                     "source_tag": source_tag,
-                    "tenant_id": tenant_id,
                     "content_hash": content_hash,
                     **doc_metadata
                 })
@@ -245,12 +236,12 @@ async def ingest_documents(
     vectors_added = 0
     if all_docs:
         try:
-            vector_store = get_vector_store(tenant_id, source_tag)
+            vector_store = get_vector_store(source_tag)
             vector_store.add_documents(all_docs)
             vectors_added = len(all_docs)
             
             logger.info(
-                f"[Ingest] namespace={_build_namespace(tenant_id, source_tag)} "
+                f"[Ingest] namespace={_build_namespace(source_tag)} "
                 f"+{len(all_docs)} chunks from {len(processed_sources)} sources"
             )
         except Exception as e:
@@ -262,12 +253,11 @@ async def ingest_documents(
         "chunks_added": vectors_added,
         "sources_processed": processed_sources,
         "sources_failed": failed_sources,
-        "namespace": _build_namespace(tenant_id, source_tag)
+        "namespace": _build_namespace(source_tag)
     }
 
 
 async def query_knowledge_base(
-    tenant_id: str,
     query: str,
     k: int = 5,
     source_tag: Optional[str] = None,
@@ -278,7 +268,6 @@ async def query_knowledge_base(
     Query the knowledge base for relevant documents.
     
     Args:
-        tenant_id: Unique identifier for the tenant
         query: Search query string
         k: Number of results to return
         source_tag: Filter by source type
@@ -288,10 +277,9 @@ async def query_knowledge_base(
     Returns:
         List of dictionaries with content, source, score, and metadata
     """
-    namespace = _build_namespace(tenant_id, source_tag)
     
     try:
-        vector_store = get_vector_store(tenant_id, source_tag)
+        vector_store = get_vector_store(source_tag)
         
         # Build filter dictionary
         filter_dict = {}
@@ -320,12 +308,11 @@ async def query_knowledge_base(
         return formatted_results
         
     except Exception as e:
-        logger.error(f"[KB Query] namespace={namespace}: {e}")
+        logger.error(f"[KB Query]: {e}")
         return []
 
 
 def delete_document_from_kb(
-    tenant_id: str,
     source: str,
     source_tag: Optional[str] = None
 ) -> bool:
@@ -333,7 +320,6 @@ def delete_document_from_kb(
     Delete a document from the knowledge base.
     
     Args:
-        tenant_id: Unique identifier for the tenant
         source: Source file path to delete
         source_tag: Source tag for filtering
         
@@ -343,7 +329,7 @@ def delete_document_from_kb(
     try:
         pc = get_pinecone_client()
         index = pc.Index(PINECONE_INDEX_NAME)
-        namespace = _build_namespace(tenant_id, source_tag)
+        namespace = _build_namespace(source_tag)
         
         # Delete by metadata filter
         index.delete(
@@ -359,8 +345,8 @@ def delete_document_from_kb(
         return False
 
 
-def list_namespaces(tenant_id: str) -> List[str]:
-    """List all namespaces for a tenant"""
+def list_namespaces() -> List[str]:
+    """List all namespaces"""
     try:
         pc = get_pinecone_client()
         index = pc.Index(PINECONE_INDEX_NAME)
@@ -368,11 +354,8 @@ def list_namespaces(tenant_id: str) -> List[str]:
         # Get index stats
         stats = index.describe_index_stats()
         namespaces = list(stats.namespaces.keys())
-        
-        # Filter for tenant namespaces
-        tenant_namespaces = [ns for ns in namespaces if ns.startswith(f"{tenant_id}:")]
-        
-        return tenant_namespaces
+                
+        return namespaces
         
     except Exception as e:
         logger.error(f"[KB List] Failed to list namespaces: {e}")
@@ -388,7 +371,6 @@ if __name__ == "__main__":
     print("=" * 50)
     
     # result = asyncio.run(ingest_documents(
-    #     tenant_id='default',
     #     sources=['codingtron.txt'],
     #     source_tag='codingtron'
     # ))
@@ -398,7 +380,7 @@ if __name__ == "__main__":
     print("\n" + "=" * 50)
     print("Listing namespaces")
     print("=" * 50)
-    namespaces = list_namespaces("default")
+    namespaces = list_namespaces()
     print("Available namespaces:", namespaces)
     
     ## Example 2: Query knowledge base
@@ -411,7 +393,6 @@ if __name__ == "__main__":
         print(f"Query: {query}")
         
         results = await query_knowledge_base(
-            tenant_id='default',
             query=query,
             k=3,
             source_tag='codingtron'

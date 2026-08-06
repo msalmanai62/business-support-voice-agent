@@ -21,7 +21,6 @@ from app.api.schemas import (
     CallFilterParams,
     CallDirection,
     CallStatus,
-    Disposition,
 )
 from app.api.dependencies import get_sync_db, get_db_operations
 from voice_agent.db_operations import VoiceAgentDB
@@ -50,7 +49,7 @@ async def make_outbound_call(
     - Creates a call session in the database
     - Dispatches the agent job to LiveKit
     
-    The call is processed asynchronously. Use the correlation_id to track status.
+    The call is processed asynchronously. Use the voice_trigger_id to track status.
     """
     try:
         # Import here to avoid circular imports
@@ -106,7 +105,6 @@ async def list_calls(
     Supports filtering by:
     - Phone number (partial match)
     - Call status
-    - Disposition
     - Call direction
     - Date range
     
@@ -122,9 +120,6 @@ async def list_calls(
         
         if params.status_filter:
             query = query.filter(CallSessionModel.status == params.status_filter)
-            
-        if params.disposition_filter:
-            query = query.filter(CallSessionModel.disposition == params.disposition_filter)
             
         if params.direction_filter:
             query = query.filter(CallSessionModel.direction == params.direction_filter)
@@ -258,7 +253,7 @@ async def get_call_details(
     Get detailed information about a specific call.
     
     Includes:
-    - Call metadata (status, disposition, direction)
+    - Call metadata (status, direction)
     - Contact information
     - Call metrics (duration, connection status)
     - Transcript (if available)
@@ -288,23 +283,23 @@ async def get_call_details(
         db.close()
 
 
-@router.get("/by-correlation/{correlation_id}", response_model=CallSessionResponse)
+@router.get("/by-correlation/{voice_trigger_id}", response_model=CallSessionResponse)
 async def get_call_by_correlation(
-    correlation_id: str,
+    voice_trigger_id: str,
     db: VoiceAgentDB = Depends(get_db_operations),
 ) -> CallSessionResponse:
     """
     Get call details by correlation ID.
     
-    This is useful when you only have the correlation_id from the outbound call response.
+    This is useful when you only have the voice_trigger_id from the outbound call response.
     """
     try:
-        call = db.get_call_session(correlation_id)
+        call = db.get_call_session(voice_trigger_id)
         
         if not call:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Call with correlation ID {correlation_id} not found"
+                detail=f"Call with correlation ID {voice_trigger_id} not found"
             )
         
         return CallSessionResponse.model_validate(call)
@@ -321,73 +316,3 @@ async def get_call_by_correlation(
         db.close()
 
 
-@router.post("/{call_id}/retry", response_model=OutboundCallResponse)
-async def retry_call(
-    call_id: UUID,
-    db: VoiceAgentDB = Depends(get_db_operations),
-) -> OutboundCallResponse:
-    """
-    Retry a failed call.
-    
-    Creates a new call session as a retry of the original call.
-    Only allowed if the original call:
-    - Has a retry-eligible disposition (no_answer, call_failed, no_response, voicemail_left)
-    - Has not exceeded max attempts
-    - Is within the timebox period
-    """
-    try:
-        # Get original call
-        original_call = db.get_call_session_by_id(call_id)
-        
-        if not original_call:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Call with ID {call_id} not found"
-            )
-        
-        # Check if retry is allowed
-        if not db.should_retry(original_call.correlation_id):
-            validation = db.validate_call_policy(original_call.correlation_id)
-            return OutboundCallResponse(
-                success=False,
-                status="blocked",
-                correlation_id=original_call.correlation_id,
-                error=validation.get('reason', 'Retry not allowed')
-            )
-        
-        # Create retry session
-        retry_session = db.create_retry_session(original_call.correlation_id)
-        
-        if not retry_session:
-            return OutboundCallResponse(
-                success=False,
-                status="failed",
-                correlation_id=original_call.correlation_id,
-                error="Failed to create retry session"
-            )
-        
-        # Initiate the retry call
-        from scripts.outbound_call import initiate_outbound_call
-        
-        result = initiate_outbound_call(
-            phone_number=retry_session.phone_e164,
-            contact_name=retry_session.contact_name,
-            context=retry_session.context,
-            call_window_start=retry_session.call_window_start,
-            call_window_end=retry_session.call_window_end,
-            timezone=retry_session.timezone,
-            skip_validation=True  # Already validated above
-        )
-        
-        return OutboundCallResponse(**result)
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error retrying call: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retry call: {str(e)}"
-        )
-    finally:
-        db.close()

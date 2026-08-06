@@ -169,7 +169,7 @@ result = initiate_outbound_call(
 )
 
 print(result)
-# {'success': True, 'correlation_id': '...', 'job_id': '...', 'status': 'initiated'}
+# {'success': True, 'voice_trigger_id': '...', 'job_id': '...', 'status': 'initiated'}
 ```
 
 ### 3. Handling Inbound Calls
@@ -258,7 +258,7 @@ Key tables:
 ```python
 {
   "event_type": "VOICE_TRIGGER",
-  "correlation_id": "unique-id",
+  "voice_trigger_id": "unique-id",
   "direction": "outbound",
   "contact": {
     "phone_e164": "+15551234567",
@@ -285,7 +285,7 @@ Key tables:
 ```python
 {
   "event_type": "VOICE_OUTCOME",
-  "correlation_id": "unique-id",
+  "voice_trigger_id": "unique-id",
   "disposition": "resolved",
   "connected": true,
   "voicemail_left": false,
@@ -357,7 +357,7 @@ stats = db.get_call_stats(hours=24)
 recent = db.get_recent_calls(limit=10)
 
 # Get call with full details
-call = db.get_call_session(correlation_id="xxx")
+call = db.get_call_session(voice_trigger_id="xxx")
 print(f"Duration: {call.duration_seconds}s")
 print(f"Transcript: {call.transcript}")
 ```

@@ -76,7 +76,7 @@ def test_create_call_session():
     try:
         with VoiceAgentDB() as db:
             session = db.create_call_session(
-                correlation_id="test-correlation-001",
+                voice_trigger_id="test-correlation-001",
                 direction=CallDirection.OUTBOUND,
                 phone_e164="+1234567890",
                 contact_name="Test User",
@@ -86,52 +86,52 @@ def test_create_call_session():
             )
             
             assert session.id is not None, "Session ID should be generated"
-            assert session.correlation_id == "test-correlation-001"
+            assert session.voice_trigger_id == "test-correlation-001"
             assert session.direction == CallDirection.OUTBOUND
             assert session.status == CallStatus.INITIATED
             
-            return session.id, session.correlation_id
+            return session.id, session.voice_trigger_id
     except Exception as e:
         raise Exception(f"Failed to create call session: {e}")
 
 
-def test_get_call_session(correlation_id: str):
-    """Test retrieving a call session by correlation_id"""
+def test_get_call_session(voice_trigger_id: str):
+    """Test retrieving a call session by voice_trigger_id"""
     try:
         with VoiceAgentDB() as db:
-            session = db.get_call_session(correlation_id)
-            assert session is not None, f"Session not found: {correlation_id}"
-            assert session.correlation_id == correlation_id
+            session = db.get_call_session(voice_trigger_id)
+            assert session is not None, f"Session not found: {voice_trigger_id}"
+            assert session.voice_trigger_id == voice_trigger_id
             return session
     except Exception as e:
         raise Exception(f"Failed to get call session: {e}")
 
 
-def test_update_call_status(correlation_id: str):
+def test_update_call_status(voice_trigger_id: str):
     """Test updating call status"""
     try:
         with VoiceAgentDB() as db:
             result = db.update_call_status(
-                correlation_id=correlation_id,
+                voice_trigger_id=voice_trigger_id,
                 status=CallStatus.CONNECTED,
                 notes="Test status update"
             )
             assert result is True, "Update should return True"
             
             # Verify update
-            session = db.get_call_session(correlation_id)
+            session = db.get_call_session(voice_trigger_id)
             assert session.status == CallStatus.CONNECTED
             assert session.notes == "Test status update"
     except Exception as e:
         raise Exception(f"Failed to update call status: {e}")
 
 
-def test_complete_call(correlation_id: str):
+def test_complete_call(voice_trigger_id: str):
     """Test completing a call with all fields"""
     try:
         with VoiceAgentDB() as db:
             result = db.complete_call(
-                correlation_id=correlation_id,
+                voice_trigger_id=voice_trigger_id,
                 disposition=Disposition.RESOLVED,
                 transcript="Test transcript content",
                 recording_url="https://example.com/recording.mp3",
@@ -144,7 +144,7 @@ def test_complete_call(correlation_id: str):
             assert result is True, "Complete call should return True"
             
             # Verify completion
-            session = db.get_call_session(correlation_id)
+            session = db.get_call_session(voice_trigger_id)
             assert session.status == CallStatus.COMPLETED
             assert session.disposition == Disposition.RESOLVED
             assert session.transcript == "Test transcript content"
@@ -165,18 +165,18 @@ def test_get_calls_for_retry():
         raise Exception(f"Failed to get calls for retry: {e}")
 
 
-def test_increment_attempt(correlation_id: str):
+def test_increment_attempt(voice_trigger_id: str):
     """Test incrementing attempt counter"""
     try:
         with VoiceAgentDB() as db:
-            session = db.get_call_session(correlation_id)
+            session = db.get_call_session(voice_trigger_id)
             original_attempt = session.attempt_number
             
-            result = db.increment_attempt(correlation_id)
+            result = db.increment_attempt(voice_trigger_id)
             assert result is True, "Increment attempt should return True"
             
             # Verify increment
-            session = db.get_call_session(correlation_id)
+            session = db.get_call_session(voice_trigger_id)
             assert session.attempt_number == original_attempt + 1
     except Exception as e:
         raise Exception(f"Failed to increment attempt: {e}")
@@ -192,22 +192,22 @@ def test_log_audit_event():
         with VoiceAgentDB() as db:
             audit = db.log_audit_event(
                 event_type="TEST_EVENT",
-                correlation_id="test-correlation-001",
+                voice_trigger_id="test-correlation-001",
                 details={"test_key": "test_value", "number": 123}
             )
             assert audit.id is not None, "Audit log ID should be generated"
             assert audit.event_type == "TEST_EVENT"
-            assert audit.correlation_id == "test-correlation-001"
+            assert audit.voice_trigger_id == "test-correlation-001"
             assert audit.details["test_key"] == "test_value"
     except Exception as e:
         raise Exception(f"Failed to log audit event: {e}")
 
 
-def test_get_audit_logs_by_correlation(correlation_id: str):
-    """Test retrieving audit logs by correlation_id"""
+def test_get_audit_logs_by_correlation(voice_trigger_id: str):
+    """Test retrieving audit logs by voice_trigger_id"""
     try:
         with VoiceAgentDB() as db:
-            logs = db.get_audit_logs_by_correlation(correlation_id)
+            logs = db.get_audit_logs_by_correlation(voice_trigger_id)
             assert isinstance(logs, list), "Should return a list"
             # Should have at least the test event we just created
             assert len(logs) > 0, "Should have at least one audit log"
@@ -361,7 +361,7 @@ def test_log_rag_query():
         with VoiceAgentDB() as db:
             # First create a call session for foreign key
             session = db.create_call_session(
-                correlation_id="test-rag-correlation",
+                voice_trigger_id="test-rag-correlation",
                 direction=CallDirection.INBOUND,
                 phone_e164="+1112223333",
                 room_name="test-rag-room"
@@ -474,7 +474,7 @@ def test_call_direction_enum():
         # Test that we can use in SQL
         with VoiceAgentDB() as db:
             session = db.create_call_session(
-                correlation_id="test-enum-inbound",
+                voice_trigger_id="test-enum-inbound",
                 direction=CallDirection.INBOUND,
                 phone_e164="+1234567899"
             )
@@ -511,12 +511,12 @@ def test_disposition_enum():
         # Test using in database
         with VoiceAgentDB() as db:
             session = db.create_call_session(
-                correlation_id="test-disp-enum",
+                voice_trigger_id="test-disp-enum",
                 direction=CallDirection.INBOUND,
                 phone_e164="+9876543210"
             )
             db.complete_call(
-                correlation_id="test-disp-enum",
+                voice_trigger_id="test-disp-enum",
                 disposition=Disposition.ESCALATION_REQUIRED
             )
             
@@ -563,7 +563,7 @@ def run_all_tests():
     
     # Track IDs for cleanup
     test_session_id = None
-    test_correlation_id = None
+    test_voice_trigger_id = None
     test_doc_id = None
     
     try:
@@ -571,35 +571,35 @@ def run_all_tests():
         logger.info("\n--- Call Session Tests ---")
         
         try:
-            session_id, correlation_id = test_create_call_session()
+            session_id, voice_trigger_id = test_create_call_session()
             test_session_id = session_id
-            test_correlation_id = correlation_id
+            test_voice_trigger_id = voice_trigger_id
             results.add_pass("test_create_call_session")
         except Exception as e:
             results.add_fail("test_create_call_session", str(e))
-            correlation_id = None
+            voice_trigger_id = None
         
-        if correlation_id:
+        if voice_trigger_id:
             try:
-                test_get_call_session(correlation_id)
+                test_get_call_session(voice_trigger_id)
                 results.add_pass("test_get_call_session")
             except Exception as e:
                 results.add_fail("test_get_call_session", str(e))
             
             try:
-                test_update_call_status(correlation_id)
+                test_update_call_status(voice_trigger_id)
                 results.add_pass("test_update_call_status")
             except Exception as e:
                 results.add_fail("test_update_call_status", str(e))
             
             try:
-                test_increment_attempt(correlation_id)
+                test_increment_attempt(voice_trigger_id)
                 results.add_pass("test_increment_attempt")
             except Exception as e:
                 results.add_fail("test_increment_attempt", str(e))
             
             try:
-                test_complete_call(correlation_id)
+                test_complete_call(voice_trigger_id)
                 results.add_pass("test_complete_call")
             except Exception as e:
                 results.add_fail("test_complete_call", str(e))
@@ -619,9 +619,9 @@ def run_all_tests():
         except Exception as e:
             results.add_fail("test_log_audit_event", str(e))
         
-        if correlation_id:
+        if voice_trigger_id:
             try:
-                test_get_audit_logs_by_correlation(correlation_id)
+                test_get_audit_logs_by_correlation(voice_trigger_id)
                 results.add_pass("test_get_audit_logs_by_correlation")
             except Exception as e:
                 results.add_fail("test_get_audit_logs_by_correlation", str(e))

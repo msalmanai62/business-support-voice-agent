@@ -95,7 +95,6 @@ async def add_document(
     """
     try:
         settings = get_settings()
-        tenant_id = settings.TENANT_ID
         
         # Validate file exists
         source_path = Path(request.source)
@@ -107,7 +106,6 @@ async def add_document(
         
         # Ingest the document
         result = await ingest_documents(
-            tenant_id=tenant_id,
             sources=[request.source],
             source_tag=request.source_tag,
             metadata=request.metadata or {}
@@ -117,7 +115,7 @@ async def add_document(
         if result["chunks_added"] > 0:
             db.log_audit_event(
                 event_type="DOCUMENT_ADDED",
-                correlation_id=None,
+                voice_trigger_id=None,
                 details={
                     "source": request.source,
                     "source_tag": request.source_tag,
@@ -205,13 +203,9 @@ async def upload_document(
                 "content_type": file.content_type,
                 "uploaded": True
             })
-            
-            settings = get_settings()
-            tenant_id = settings.TENANT_ID
-            
+                        
             # Ingest the document
             result = await ingest_documents(
-                tenant_id=tenant_id,
                 sources=[temp_path],
                 source_tag=source_tag,
                 metadata=doc_metadata
@@ -221,7 +215,7 @@ async def upload_document(
             if result["chunks_added"] > 0:
                 db.log_audit_event(
                     event_type="DOCUMENT_UPLOADED",
-                    correlation_id=None,
+                    voice_trigger_id=None,
                     details={
                         "filename": file.filename,
                         "source_tag": source_tag,
@@ -272,12 +266,8 @@ async def query_documents(
     minimum score threshold are returned.
     """
     try:
-        settings = get_settings()
-        tenant_id = settings.TENANT_ID
-        
         # Query the knowledge base
         results = await query_knowledge_base(
-            tenant_id=tenant_id,
             query=request.query,
             k=request.k,
             source_tag=request.source_tag,
@@ -297,9 +287,9 @@ async def query_documents(
         ]
         
         # Build namespace string
-        namespace = tenant_id
+        namespace = "default"
         if request.source_tag:
-            namespace = f"{tenant_id}:{request.source_tag}"
+            namespace = f"default:{request.source_tag}"
         
         logger.info(f"Knowledge base query '{request.query}' returned {len(kb_results)} results")
         
@@ -379,12 +369,9 @@ async def delete_document(
                 detail=f"Document with ID {document_id} not found"
             )
         
-        settings = get_settings()
-        tenant_id = settings.TENANT_ID
         
         # Delete from vector store
         vector_deleted = delete_document_from_kb(
-            tenant_id=tenant_id,
             source=document.source,
             source_tag=document.source_tag
         )
@@ -396,7 +383,7 @@ async def delete_document(
             # Log the action
             db.log_audit_event(
                 event_type="DOCUMENT_DELETED",
-                correlation_id=None,
+                voice_trigger_id=None,
                 details={
                     "document_id": str(document_id),
                     "source": document.source,

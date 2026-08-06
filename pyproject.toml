@@ -9,7 +9,6 @@ dependencies = [
     "fastapi",
     "uvicorn[standard]",
     "python-multipart",
-    
     # Core LiveKit dependencies
     "livekit-agents[google]~=1.4",
     "livekit-api",
@@ -41,6 +40,7 @@ dependencies = [
     "requests",
     "python-dateutil",
     "pinecone>=5.0,<6.0",
+    "livekit-plugins-ai-coustics~=0.2",
 ]
 
 [build-system]

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from voice_agent.models import (
     CallSession, AuditLog, DNCList, KnowledgeDocument, 
     KnowledgeChunk, RAGQuery, SystemConfig,
-    CallStatus, Disposition, CallDirection
+    CallStatus, CallDirection
 )
 from voice_agent.database import get_db_session
 
@@ -57,7 +57,7 @@ class VoiceAgentDB:
     
     def create_call_session(
         self,
-        correlation_id: str,
+        voice_trigger_id: str,
         direction: CallDirection,
         phone_e164: str,
         contact_name: Optional[str] = None,
@@ -65,16 +65,12 @@ class VoiceAgentDB:
         call_window_start: Optional[str] = None,
         call_window_end: Optional[str] = None,
         timezone: str = "UTC",
-        max_attempts: int = 3,
-        attempt_number: int = 1,
-        retry_interval_minutes: int = 60,
-        timebox_hours: int = 48,
         context: Optional[Dict[str, Any]] = None,
         room_name: Optional[str] = None
     ) -> CallSession:
         """Create a new call session"""
         session = CallSession(
-            correlation_id=correlation_id,
+            voice_trigger_id=voice_trigger_id,
             direction=direction,
             phone_e164=phone_e164,
             contact_name=contact_name,
@@ -82,28 +78,24 @@ class VoiceAgentDB:
             call_window_start=call_window_start,
             call_window_end=call_window_end,
             timezone=timezone,
-            max_attempts=max_attempts,
-            attempt_number=attempt_number,
-            retry_interval_minutes=retry_interval_minutes,
-            timebox_hours=timebox_hours,
             context=context or {},
             room_name=room_name,
             status=CallStatus.INITIATED
         )
         self.session.add(session)
         self.session.flush()
-        logger.info(f"Created call session: {correlation_id}")
+        logger.info(f"Created call session: {voice_trigger_id}")
         return session
     
-    def get_call_session(self, correlation_id: str) -> Optional[CallSession]:
+    def get_call_session(self, voice_trigger_id: str) -> Optional[CallSession]:
         """Get call session by correlation ID"""
         return self.session.query(CallSession).filter(
-            CallSession.correlation_id == correlation_id
+            CallSession.voice_trigger_id == voice_trigger_id
         ).first()
 
-    def get_call_by_correlation_id(self, correlation_id: str) -> Optional[CallSession]:
+    def get_call_by_voice_trigger_id(self, voice_trigger_id: str) -> Optional[CallSession]:
         """Alias for get_call_session - used by API and agent"""
-        return self.get_call_session(correlation_id)
+        return self.get_call_session(voice_trigger_id)
 
     def get_call_session_by_id(self, session_id: UUID) -> Optional[CallSession]:
         """Get call session by ID"""
@@ -113,14 +105,14 @@ class VoiceAgentDB:
     
     def update_call_status(
         self,
-        correlation_id: str,
+        voice_trigger_id: str,
         status: CallStatus,
         notes: Optional[str] = None
     ) -> bool:
         """Update call status"""
-        session = self.get_call_session(correlation_id)
+        session = self.get_call_session(voice_trigger_id)
         if not session:
-            logger.warning(f"Call session not found: {correlation_id}")
+            logger.warning(f"Call session not found: {voice_trigger_id}")
             return False
         
         session.status = status
@@ -134,49 +126,13 @@ class VoiceAgentDB:
             session.connected_at = datetime.now(timezone.utc)
         
         self.session.flush()
-        logger.info(f"Updated call {correlation_id} status to {status.value}")
+        logger.info(f"Updated call {voice_trigger_id} status to {status.value}")
         return True
     
-    def increment_attempt(self, correlation_id: str) -> bool:
-        """Increment the attempt counter for a call session"""
-        session = self.get_call_session(correlation_id)
-        if not session:
-            logger.warning(f"Call session not found: {correlation_id}")
-            return False
-        
-        session.attempt_number += 1
-        session.last_attempt_at = datetime.now(timezone.utc)
-        self.session.flush()
-        logger.info(f"Incremented attempt for {correlation_id} to {session.attempt_number}")
-        return True
-    
-    def get_calls_for_retry(
-        self,
-        limit: int = 10,
-        dispositions: Optional[List[Disposition]] = None
-    ) -> List[CallSession]:
-        """Get calls that are eligible for retry"""
-        if dispositions is None:
-            dispositions = [
-                Disposition.NO_ANSWER,
-                Disposition.CALL_FAILED,
-                Disposition.NO_RESPONSE
-            ]
-        
-        query = self.session.query(CallSession).filter(
-            and_(
-                CallSession.disposition.in_([d.value for d in dispositions]),
-                CallSession.attempt_number < CallSession.max_attempts,
-                CallSession.status == CallStatus.COMPLETED
-            )
-        ).order_by(desc(CallSession.last_attempt_at))
-        
-        return query.limit(limit).all()
     
     def complete_call(
         self,
-        correlation_id: str,
-        disposition: Optional[Disposition] = None,
+        voice_trigger_id: str,
         transcript: Optional[str] = None,
         recording_url: Optional[str] = None,
         duration_seconds: Optional[int] = None,
@@ -186,13 +142,12 @@ class VoiceAgentDB:
         notes: Optional[str] = None
     ) -> bool:
         """Complete a call with final details"""
-        session = self.get_call_session(correlation_id)
+        session = self.get_call_session(voice_trigger_id)
         if not session:
-            logger.warning(f"Call session not found: {correlation_id}")
+            logger.warning(f"Call session not found: {voice_trigger_id}")
             return False
         
         session.status = CallStatus.COMPLETED
-        session.disposition = disposition
         session.ended_at = datetime.now(timezone.utc)
         
         if transcript:
@@ -213,7 +168,7 @@ class VoiceAgentDB:
             session.notes = notes if not session.notes else f"{session.notes}\n{notes}"
         
         self.session.flush()
-        logger.info(f"Completed call {correlation_id} with disposition {disposition}")
+        logger.info(f"Completed call {voice_trigger_id}")
         return True
     
     def get_recent_calls(
@@ -273,90 +228,6 @@ class VoiceAgentDB:
             "period_hours": hours
         }
     
-    # ============== Policy Validation ==============
-    
-    def validate_call_policy(self, correlation_id: str) -> Dict[str, Any]:
-        """
-        Validate if a call should be made based on policy rules
-        Returns dict with validation result and reason
-        """
-        result = {
-            'allowed': True,
-            'reason': '',
-            'retry_after_minutes': None
-        }
-        
-        session = self.get_call_session(correlation_id)
-        if not session:
-            # No existing session - first attempt
-            return result
-        
-        # Check max attempts
-        if session.attempt_number >= session.max_attempts:
-            result['allowed'] = False
-            result['reason'] = f"Exceeded max attempts ({session.max_attempts})"
-            return result
-        
-        # Check timebox expiration
-        timebox_end = session.first_attempt_at + timedelta(hours=session.timebox_hours)
-        if datetime.now(timezone.utc) > timebox_end:
-            result['allowed'] = False
-            result['reason'] = f"Timebox expired ({session.timebox_hours} hours)"
-            return result
-        
-        # Check retry interval
-        time_since_first = datetime.now(timezone.utc) - session.first_attempt_at
-        retry_window = timedelta(minutes=session.retry_interval_minutes)
-        
-        if time_since_first > retry_window:
-            minutes_elapsed = int(time_since_first.total_seconds() / 60)
-            result['allowed'] = False
-            result['reason'] = f"Retry window expired ({minutes_elapsed} minutes since first attempt)"
-            return result
-        
-        return result
-    
-    def should_retry(self, correlation_id: str) -> bool:
-        """Check if call should be retried based on policy"""
-        validation = self.validate_call_policy(correlation_id)
-        return validation['allowed']
-    
-    def create_retry_session(self, correlation_id: str) -> Optional[CallSession]:
-        """Create a retry session from existing call"""
-        original = self.get_call_session(correlation_id)
-        if not original:
-            return None
-        
-        if not self.should_retry(correlation_id):
-            logger.info(f"Retry not allowed for {correlation_id}")
-            return None
-        
-        # Create new correlation ID for retry
-        new_correlation_id = f"{original.correlation_id}_retry_{original.attempt_number + 1}"
-        
-        retry_session = CallSession(
-            correlation_id=new_correlation_id,
-            direction=original.direction,
-            phone_e164=original.phone_e164,
-            contact_name=original.contact_name,
-            sip_trunk_id=original.sip_trunk_id,
-            call_window_start=original.call_window_start,
-            call_window_end=original.call_window_end,
-            timezone=original.timezone,
-            max_attempts=original.max_attempts,
-            attempt_number=original.attempt_number + 1,
-            retry_interval_minutes=original.retry_interval_minutes,
-            timebox_hours=original.timebox_hours,
-            context=original.context,
-            status=CallStatus.INITIATED
-        )
-        
-        self.session.add(retry_session)
-        self.session.flush()
-        
-        logger.info(f"Created retry session: {new_correlation_id}")
-        return retry_session
-    
     # ============== DNC List Operations ==============
     
     def is_phone_on_dnc_list(self, phone_e164: str) -> bool:
@@ -412,43 +283,43 @@ class VoiceAgentDB:
     def log_audit_event(
         self,
         event_type: str,
-        correlation_id: Optional[str] = None,
+        voice_trigger_id: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         call_session_id: Optional[UUID] = None
     ) -> AuditLog:
         """Log an audit event and return the audit log entry"""
         log = AuditLog(
             event_type=event_type,
-            correlation_id=correlation_id,
+            voice_trigger_id=voice_trigger_id,
             details=details or {},
             call_session_id=call_session_id
         )
         self.session.add(log)
         self.session.flush()
         
-        logger.info(f"Audit event: {event_type} for {correlation_id}")
+        logger.info(f"Audit event: {event_type} for {voice_trigger_id}")
         return log
     
     def get_audit_logs(
         self,
-        correlation_id: Optional[str] = None,
+        voice_trigger_id: Optional[str] = None,
         event_type: Optional[str] = None,
         limit: int = 100
     ) -> List[AuditLog]:
         """Get audit logs with optional filters"""
         query = self.session.query(AuditLog)
         
-        if correlation_id:
-            query = query.filter(AuditLog.correlation_id == correlation_id)
+        if voice_trigger_id:
+            query = query.filter(AuditLog.voice_trigger_id == voice_trigger_id)
         
         if event_type:
             query = query.filter(AuditLog.event_type == event_type)
         
         return query.order_by(desc(AuditLog.created_at)).limit(limit).all()
     
-    def get_audit_logs_by_correlation(self, correlation_id: str) -> List[AuditLog]:
+    def get_audit_logs_by_correlation(self, voice_trigger_id: str) -> List[AuditLog]:
         """Get audit logs by correlation ID (convenience method)"""
-        return self.get_audit_logs(correlation_id=correlation_id)
+        return self.get_audit_logs(voice_trigger_id=voice_trigger_id)
     
     # ============== RAG Operations ==============
     

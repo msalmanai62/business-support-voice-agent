@@ -52,8 +52,8 @@ async def list_audit_logs(
         query = db.session.query(AuditLogModel)
         
         # Apply filters
-        if params.correlation_id:
-            query = query.filter(AuditLogModel.correlation_id == params.correlation_id)
+        if params.voice_trigger_id:
+            query = query.filter(AuditLogModel.voice_trigger_id == params.voice_trigger_id)
         
         if params.event_type:
             query = query.filter(AuditLogModel.event_type == params.event_type)
@@ -94,9 +94,9 @@ async def list_audit_logs(
         db.close()
 
 
-@router.get("/by-correlation/{correlation_id}", response_model=AuditLogListResponse)
+@router.get("/by-correlation/{voice_trigger_id}", response_model=AuditLogListResponse)
 async def get_logs_by_correlation(
-    correlation_id: str,
+    voice_trigger_id: str,
     limit: int = Query(100, ge=1, le=500, description="Maximum number of logs to return"),
     db: VoiceAgentDB = Depends(get_db_operations),
 ) -> AuditLogListResponse:
@@ -108,7 +108,7 @@ async def get_logs_by_correlation(
     """
     try:
         logs = db.get_audit_logs(
-            correlation_id=correlation_id,
+            voice_trigger_id=voice_trigger_id,
             limit=limit
         )
         

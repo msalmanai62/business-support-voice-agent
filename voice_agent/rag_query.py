@@ -24,7 +24,6 @@ class RAGResult:
 
 async def rag_query_tool(
     query: str,
-    tenant_id: str,
     call_session_id: Optional[str] = None,
     k: int = 3,
     source_tag: Optional[str] = None,
@@ -40,7 +39,6 @@ async def rag_query_tool(
     
     Args:
         query: The question or topic to search for
-        tenant_id: Tenant ID for namespace isolation
         call_session_id: Current call session ID for logging
         k: Number of results to retrieve
         source_tag: Optional filter by source tag
@@ -50,11 +48,10 @@ async def rag_query_tool(
         Formatted response with relevant information
     """
     try:
-        logger.info(f"[RAG Tool] Query: '{query}' for tenant {tenant_id}")
+        logger.info(f"[RAG Tool] Query: '{query}'")
         
         # Query the knowledge base
         results = await query_knowledge_base(
-            tenant_id=tenant_id,
             query=query,
             k=k,
             source_tag=source_tag,
@@ -109,12 +106,11 @@ def format_rag_results(results: List[Dict[str, Any]], query: str) -> str:
     return formatted
 
 
-async def check_knowledge_base_available(tenant_id: str) -> bool:
-    """Check if knowledge base has documents for tenant"""
+async def check_knowledge_base_available() -> bool:
+    """Check if knowledge base has documents"""
     try:
         # Try a simple query to check if namespace has data
         results = await query_knowledge_base(
-            tenant_id=tenant_id,
             query="test",
             k=1
         )

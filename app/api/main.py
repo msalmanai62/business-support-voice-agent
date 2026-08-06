@@ -17,7 +17,9 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+import os
 
 from app.config.settings import get_settings
 from voice_agent.database import init_database, engine
@@ -87,6 +89,11 @@ app.add_middleware(
 )
 
 
+# Mount static files
+static_dir = os.path.join(os.path.dirname(__file__), "..", "static")
+if os.path.exists(static_dir):
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
 # Custom exception handlers
 @app.exception_handler(Exception)
 async def general_exception_handler(request, exc):
@@ -132,7 +139,12 @@ app.include_router(
 
 @app.get("/", tags=["health"])
 async def root():
-    """Root endpoint - API information."""
+    """Root endpoint - Serve the frontend application."""
+    index_file = os.path.join(static_dir, "index.html")
+    if os.path.exists(index_file):
+        return FileResponse(index_file)
+    
+    # Fallback to API info if frontend not built
     settings = get_settings()
     return {
         "name": "Voice Agent Management API",
@@ -140,6 +152,7 @@ async def root():
         "environment": settings.ENVIRONMENT,
         "docs_url": "/docs",
         "health_url": "/health",
+        "frontend": "Not built - please ensure static/index.html exists"
     }
 
 

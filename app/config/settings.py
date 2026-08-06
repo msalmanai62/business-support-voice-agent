@@ -58,7 +58,6 @@ class Settings(BaseSettings):
     # Organization
     ORG_NAME: str = "Business Support"
     CALLBACK_NUMBER: Optional[str] = None
-    TENANT_ID: str = "default"
     
     # Retry Policy Defaults
     DEFAULT_MAX_ATTEMPTS: int = 3

@@ -140,7 +140,7 @@ async def add_to_dnc(
         # Log the action
         db.log_audit_event(
             event_type="DNC_ADDED",
-            correlation_id=None,
+            voice_trigger_id=None,
             details={
                 "phone_e164": request.phone_e164,
                 "reason": request.reason,
@@ -195,7 +195,7 @@ async def remove_from_dnc(
             # Log the action
             db.log_audit_event(
                 event_type="DNC_REMOVED",
-                correlation_id=None,
+                voice_trigger_id=None,
                 details={
                     "phone_e164": phone_number,
                     "previous_reason": entry.reason,

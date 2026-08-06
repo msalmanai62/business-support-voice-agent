@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 async def ingest_single_file(
     file_path: str,
     source_tag: str,
-    tenant_id: str = "default",
     metadata: dict = None
 ) -> dict:
     """Ingest a single file"""
@@ -36,7 +35,6 @@ async def ingest_single_file(
         }
     
     result = await ingest_documents(
-        tenant_id=tenant_id,
         sources=[file_path],
         source_tag=source_tag,
         metadata=metadata
@@ -54,7 +52,6 @@ async def ingest_single_file(
 async def ingest_directory(
     directory: str,
     source_tag: str,
-    tenant_id: str = "default",
     extensions: List[str] = None,
     recursive: bool = True
 ) -> dict:
@@ -88,7 +85,6 @@ async def ingest_directory(
     
     # Ingest all files
     result = await ingest_documents(
-        tenant_id=tenant_id,
         sources=[str(f) for f in files],
         source_tag=source_tag
     )
@@ -102,7 +98,7 @@ async def ingest_directory(
     }
 
 
-def list_documents(tenant_id: str = "default", source_tag: str = None) -> list:
+def list_documents(source_tag: str = None) -> list:
     """List documents in the knowledge base"""
     db = VoiceAgentDB()
     
@@ -152,13 +148,11 @@ def main():
     
     # List command
     list_cmd = subparsers.add_parser('list', help='List ingested documents')
-    list_cmd.add_argument('--tenant', default='default', help='Tenant ID')
     list_cmd.add_argument('--tag', help='Filter by source tag')
     
     # Delete command
     delete_cmd = subparsers.add_parser('delete', help='Delete documents from knowledge base')
     delete_cmd.add_argument('source', help='Source path or document ID to delete')
-    delete_cmd.add_argument('--tenant', default='default', help='Tenant ID')
     delete_cmd.add_argument('--tag', help='Source tag')
     
     args = parser.parse_args()
@@ -194,7 +188,7 @@ def main():
             return 1
             
     elif args.command == 'list':
-        docs = list_documents(args.tenant, args.tag)
+        docs = list_documents(args.tag)
         
         if not docs:
             print("No documents found in knowledge base")

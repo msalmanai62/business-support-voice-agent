@@ -26,7 +26,7 @@ from livekit.plugins import silero
 from livekit.agents.beta.tools import EndCallTool
 from livekit.plugins.turn_detector.english import EnglishModel
 
-from voice_agent.models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, Disposition
+from voice_agent.models import VoiceTrigger, VoiceOutcome, CallDirection, CallStatus
 from voice_agent.db_operations import VoiceAgentDB
 from voice_agent.redis_client import check_kill_switch
 
@@ -36,7 +36,6 @@ load_dotenv(override=True)
 
 # Agent configuration
 AGENT_VERSION = "business-support-agent-2.0.0"
-TENANT_ID = os.environ.get("TENANT_ID", "default")
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
@@ -49,7 +48,7 @@ You are a professional Business Support Assistant. Your goal is to help customer
 CORE CAPABILITIES:
 1. Answer questions using the knowledge base (use the rag_query tool)
 2. Transfer calls to human agents when needed (use the transfer_call tool)
-3. Handle voicemail and call endings appropriately
+3. Call endings appropriately
 4. Maintain a helpful, professional tone
 
 CONVERSATION GUIDELINES:
@@ -74,16 +73,10 @@ PHI/SECURITY GUIDELINES:
 - Direct customers to secure channels for sensitive operations
 - If asked about specific account details you don't have, offer to transfer
 
-VOICEMAIL HANDLING:
-- If you detect voicemail (beep tone), call detected_voicemail immediately
-- Keep voicemail under 30 seconds
 
 HOW TO END THE CALL (CRITICAL):
-- For normal endings: Use set_disposition(disposition) tool first, follow its exact instructions, then use end_call.
-- For voicemail: Use detected_voicemail tool — it handles the message and guides you to end.
 - For transfers: Use transfer_call tool — it handles the full transfer flow.
-- For DNC requests: Use add_to_dnc first, then set_disposition with 'decline', then end_call.
-- ALWAYS call set_disposition BEFORE end_call so the outcome is recorded.
+- For DNC requests: Use add_to_dnc first, then end_call.
 - End the call immediately after saying the required closing message — do not wait for a reply.
 """
 
@@ -101,12 +94,9 @@ class BusinessSupportAgent(Agent):
         self.voice_trigger = voice_trigger
         self.call_session_id = call_session_id
         self.direction = CallDirection.OUTBOUND if voice_trigger.is_outbound else CallDirection.INBOUND
-        self.tenant_id = TENANT_ID
 
         # Call state
-        self.disposition: Optional[Disposition] = None
         self.connected = False
-        self.voicemail_left = False
         self.was_transferred = False
         self.escalation_required = False
         self.transcript: str = ""
@@ -115,8 +105,7 @@ class BusinessSupportAgent(Agent):
 
         end_call_tool = EndCallTool(
             extra_description=(
-                "Ends the call professionally. Use ONLY after set_disposition has been called "
-                "and you have said the required closing message to the customer."
+                "Ends the call professionally. Use ONLY after you have said the required closing message to the customer."
             ),
             delete_room=True,
         )
@@ -134,7 +123,6 @@ class BusinessSupportAgent(Agent):
 
 CALL CONTEXT:
 - Call Direction: {self.direction.value}
-- Tenant ID: {self.tenant_id}
 - Call Session ID: {self.call_session_id}
 
 CUSTOMER INFORMATION:
@@ -147,10 +135,8 @@ ORGANIZATION CONTEXT:
 AVAILABLE TOOLS:
 1. rag_query          - Query the knowledge base to answer customer questions
 2. transfer_call      - Transfer the call to a human representative
-3. detected_voicemail - Handle voicemail after hearing the beep
-4. set_disposition    - Record the outcome of the call (REQUIRED before end_call)
-5. add_to_dnc         - Add number to Do Not Call list when customer requests it
-6. end_call           - End the call (use ONLY after set_disposition)
+3. add_to_dnc         - Add number to Do Not Call list when customer requests it
+4. end_call           - End the call
 
 TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 """
@@ -166,12 +152,12 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 
         with VoiceAgentDB() as db:
             db.update_call_status(
-                correlation_id=self.voice_trigger.correlation_id,
+                voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 status=CallStatus.CONNECTED,
             )
             db.log_audit_event(
                 event_type="AGENT_CONNECTED",
-                correlation_id=self.voice_trigger.correlation_id,
+                voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
                 details={
                     "direction": self.direction.value,
@@ -204,11 +190,11 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         )
     )
     async def rag_query(
-        self,
-        query: str,
-        k: int = 3,
-        source_tag: Optional[str] = None,
-    ) -> str:
+            self,
+            query: str,
+            k: int = 3,
+            source_tag: Optional[str] = None,
+        ) -> str:
         """
         Args:
             query: The specific question or topic to search for.
@@ -225,7 +211,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         from rag_query import rag_query_tool
         result = await rag_query_tool(
             query=query,
-            tenant_id=self.tenant_id,
             call_session_id=str(self.call_session_id),
             k=k,
             source_tag=source_tag,
@@ -239,11 +224,11 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         )
     )
     async def transfer_call(
-        self,
-        ctx: RunContext,
-        reason: str,
-        transfer_message: str = "Please hold while I transfer you to a representative who can better assist you.",
-    ) -> str:
+            self,
+            ctx: RunContext,
+            reason: str,
+            transfer_message: str = "Please hold while I transfer you to a representative who can better assist you.",
+        ) -> str:
         """
         Args:
             reason: Why the transfer is needed (for logging).
@@ -283,7 +268,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         with VoiceAgentDB() as db:
             db.log_audit_event(
                 event_type="CALL_TRANSFER_INITIATED",
-                correlation_id=self.voice_trigger.correlation_id,
+                voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
                 details={
                     "reason": reason,
@@ -305,7 +290,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             )
 
             self.was_transferred = True
-            self.disposition = Disposition.TRANSFERRED_TO_HUMAN
             logger.info(f"SIP transfer successful for call {self.call_session_id}")
             return "Transfer successful. The caller has been connected to a human representative."
 
@@ -318,78 +302,12 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             )
 
     @agents.function_tool(
-        description=(
-            "Set the call disposition before ending. "
-            "REQUIRED — always call this before using end_call to record the outcome."
-        )
-    )
-    async def set_disposition(
-        self,
-        disposition: str,
-        notes: Optional[str] = None,
-    ) -> str:
-        """
-        Args:
-            disposition: Outcome of the call. Valid values: resolved, transferred_to_human,
-                         escalation_required, callback_scheduled, information_provided,
-                         voicemail_left, no_answer, call_failed, wrong_number, decline, no_response.
-            notes: Optional additional notes.
-        """
-        try:
-            disp_enum = Disposition(disposition)
-        except ValueError:
-            valid = [d.value for d in Disposition]
-            return f"Invalid disposition '{disposition}'. Valid options are: {valid}"
-
-        self.disposition = disp_enum
-        logger.info(f"Disposition set for {self.call_session_id}: {disposition}, notes: {notes}")
-
-        closing_lines = {
-            Disposition.RESOLVED: "Thank you for calling. Your issue has been resolved. Have a great day!",
-            Disposition.INFORMATION_PROVIDED: "Thank you for calling. I hope that information was helpful. Have a great day!",
-            Disposition.CALLBACK_SCHEDULED: "Thank you. We've scheduled a callback for you. Have a great day!",
-            Disposition.TRANSFERRED_TO_HUMAN: "Connecting you now. Have a great day!",
-            Disposition.ESCALATION_REQUIRED: "We've flagged your case for priority review. Someone will follow up shortly. Thank you.",
-            Disposition.VOICEMAIL_LEFT: "Thank you. Goodbye.",
-            Disposition.WRONG_NUMBER: "I apologize for the confusion. Goodbye.",
-            Disposition.DECLINE: "I understand. Thank you for your time. Goodbye.",
-            Disposition.NO_RESPONSE: "We weren't able to connect today. Goodbye.",
-        }
-        closing = closing_lines.get(disp_enum, "Thank you for calling. Have a great day!")
-
-        return (
-            f"Disposition '{disposition}' recorded successfully. "
-            f"Say exactly: '{closing}' then use the end_call tool to end the call."
-        )
-
-    @agents.function_tool(
-        description="Handle voicemail detection. Call this AFTER you hear the voicemail greeting beep."
-    )
-    async def detected_voicemail(self) -> str:
-        """Leave a voicemail message and guide the LLM to end the call."""
-        self.voicemail_left = True
-        self.disposition = Disposition.VOICEMAIL_LEFT
-
-        org_name = self.voice_trigger.context.get("org_name", "our company")
-        callback = self.voice_trigger.context.get("callback_number", "")
-
-        voicemail_message = (
-            f"Hello, this is an automated call from {org_name}. "
-            "We were trying to reach you regarding a business matter. "
-            f"Please call us back at {callback} during business hours. Thank you!"
-        )
-
-        await self.session.generate_reply(
-            instructions=f"Read exactly: '{voicemail_message}'"
-        )
-
-        logger.info(f"Voicemail left for call {self.call_session_id}")
-        return "Voicemail message has been left. Disposition set to VOICEMAIL_LEFT. Use the end_call tool to hang up now."
-
-    @agents.function_tool(
         description="Add the caller's phone number to the Do Not Call list when the customer requests not to be called again."
     )
-    async def add_to_dnc(self, reason: str = "Customer request") -> str:
+    async def add_to_dnc(
+            self,
+            reason: str = "Customer request",
+        ) -> str:
         """Add the current phone number to the DNC list."""
         with VoiceAgentDB() as db:
             db.add_to_dnc_list(
@@ -399,7 +317,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             )
             db.log_audit_event(
                 event_type="DNC_ADDED",
-                correlation_id=self.voice_trigger.correlation_id,
+                voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 call_session_id=self.call_session_id,
                 details={"reason": reason},
             )
@@ -408,7 +326,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         return (
             "I've noted that you do not wish to receive calls. "
             "You have been added to our Do Not Call list. "
-            "Now please use set_disposition with 'decline' and then end the call."
+            "Now please end the call."
         )
 
     # ------------------------------------------------------------------
@@ -426,8 +344,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
     def generate_voice_outcome(self) -> VoiceOutcome:
         return VoiceOutcome(
             event_type="VOICE_OUTCOME",
-            correlation_id=self.voice_trigger.correlation_id,
-            disposition=self.disposition.value if self.disposition else Disposition.CALL_FAILED.value,
+            voice_trigger_id=self.voice_trigger.voice_trigger_id,
             connected=self.connected,
             voicemail_left=self.voicemail_left,
             was_transferred=self.was_transferred,
@@ -521,7 +438,7 @@ async def business_support_agent(ctx: agents.JobContext):
                 "context": {"test": True},
             }
         voice_trigger = VoiceTrigger(**metadata)
-        logger.info(f"Processing voice trigger: {voice_trigger.correlation_id}")
+        logger.info(f"Processing voice trigger: {voice_trigger.voice_trigger_id}")
     except Exception as e:
         logger.warning(f"Failed to parse voice trigger: {e}. Falling back to console defaults.")
         from models import ContactInfo, CallPolicy
@@ -553,19 +470,19 @@ async def business_support_agent(ctx: agents.JobContext):
     call_session_id = None
     try:
         with VoiceAgentDB() as db:
-            existing = db.get_call_by_correlation_id(voice_trigger.correlation_id)
+            existing = db.get_call_by_voice_trigger_id(voice_trigger.voice_trigger_id)
 
             if existing:
                 call_session_id = existing.id
                 db.update_call_status(
-                    correlation_id=voice_trigger.correlation_id,
+                    voice_trigger_id=voice_trigger.voice_trigger_id,
                     status=CallStatus.INITIATED,
                     notes=f"Agent started, Room: {ctx.room.name}",
                 )
                 logger.info(f"Using existing call session: {call_session_id}")
             else:
                 session_record = db.create_call_session(
-                    correlation_id=voice_trigger.correlation_id,
+                    voice_trigger_id=voice_trigger.voice_trigger_id,
                     direction=direction,
                     phone_e164=phone_number,
                     contact_name=voice_trigger.contact.name if voice_trigger.contact else None,
@@ -578,7 +495,7 @@ async def business_support_agent(ctx: agents.JobContext):
 
             db.log_audit_event(
                 event_type="AGENT_INITIATED",
-                correlation_id=voice_trigger.correlation_id,
+                voice_trigger_id=voice_trigger.voice_trigger_id,
                 call_session_id=call_session_id,
                 details={"direction": direction.value, "room_name": ctx.room.name},
             )
@@ -616,21 +533,12 @@ async def business_support_agent(ctx: agents.JobContext):
 
         except api.TwirpError as e:
             logger.error(f"SIP call failed (TwirpError): {e.message}")
-            agent_handler.disposition = Disposition.NO_ANSWER
             await complete_call_session(ctx, agent_handler)
             return
 
         except Exception as e:
             error_type = type(e).__name__
             logger.error(f"SIP call failed ({error_type}): {str(e)}")
-            if (
-                "declined" in str(e).lower()
-                or "busy" in str(e).lower()
-                or "486" in str(e)
-            ):
-                agent_handler.disposition = Disposition.NO_ANSWER
-            else:
-                agent_handler.disposition = Disposition.CALL_FAILED
             await complete_call_session(ctx, agent_handler)
             return
 
@@ -723,17 +631,10 @@ async def complete_call_session(
             logger.warning("No call session ID, skipping completion")
             return
 
-        # Default disposition: if the call connected and we have a real conversation,
-        # treat it as resolved; otherwise mark as failed.
-        if not agent_handler.disposition:
-            if agent_handler.connected and agent_handler.transcript and len(agent_handler.transcript) > 50:
-                agent_handler.disposition = Disposition.RESOLVED
-            else:
-                agent_handler.disposition = Disposition.CALL_FAILED
-
+        # Determine final status based on connection state
         final_status = (
             CallStatus.FAILED
-            if agent_handler.disposition in (Disposition.NO_ANSWER, Disposition.CALL_FAILED)
+            if not agent_handler.connected
             else CallStatus.COMPLETED
         )
 
@@ -741,23 +642,21 @@ async def complete_call_session(
 
         with VoiceAgentDB() as db:
             db.complete_call(
-                correlation_id=agent_handler.voice_trigger.correlation_id,
-                disposition=agent_handler.disposition,
+                voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
                 transcript=agent_handler.transcript,
                 recording_url=agent_handler.recording_url,
                 duration_seconds=agent_handler.calculate_duration(),
                 voicemail_left=agent_handler.voicemail_left,
                 was_transferred=agent_handler.was_transferred,
                 escalation_required=agent_handler.escalation_required,
-                notes=f"Call ended. Outcome: {agent_handler.disposition.value}",
+                notes=f"Call ended. Status: {final_status.value}",
             )
 
             db.log_audit_event(
                 event_type="CALL_COMPLETED",
-                correlation_id=agent_handler.voice_trigger.correlation_id,
+                voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
                 call_session_id=agent_handler.call_session_id,
                 details={
-                    "disposition": agent_handler.disposition.value,
                     "final_status": final_status.value,
                     "duration_seconds": agent_handler.calculate_duration(),
                     "connected": agent_handler.connected,

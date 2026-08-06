@@ -76,7 +76,7 @@ API_KEY=your-secret-api-key  # Optional: enables API key auth
 | GET | `/api/v1/calls` | List calls with filters |
 | GET | `/api/v1/calls/stats` | Get call statistics |
 | GET | `/api/v1/calls/{call_id}` | Get call details by ID |
-| GET | `/api/v1/calls/by-correlation/{correlation_id}` | Get call by correlation ID |
+| GET | `/api/v1/calls/by-correlation/{voice_trigger_id}` | Get call by correlation ID |
 | POST | `/api/v1/calls/{call_id}/retry` | Retry a failed call |
 
 **Query Parameters for List Calls:**
@@ -92,7 +92,7 @@ API_KEY=your-secret-api-key  # Optional: enables API key auth
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/v1/logs` | List audit logs |
-| GET | `/api/v1/logs/by-correlation/{correlation_id}` | Logs by correlation ID |
+| GET | `/api/v1/logs/by-correlation/{voice_trigger_id}` | Logs by correlation ID |
 | GET | `/api/v1/logs/event-types` | List distinct event types |
 | GET | `/api/v1/logs/recent` | Recent logs (last N minutes) |
 
@@ -145,7 +145,7 @@ curl -X POST http://localhost:8000/api/v1/calls/outbound \
 ```json
 {
   "success": true,
-  "correlation_id": "call-15551234567-20240115143025123456",
+  "voice_trigger_id": "call-15551234567-20240115143025123456",
   "job_id": "AG_abc123",
   "room_name": "voice-call-a1b2c3d4e5",
   "status": "initiated"

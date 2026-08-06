@@ -23,7 +23,7 @@ def upgrade() -> None:
     op.create_table(
         'call_sessions',
         sa.Column('id', postgresql.UUID(as_uuid=True), primary_key=True),
-        sa.Column('correlation_id', sa.String(255), unique=True, nullable=False),
+        sa.Column('voice_trigger_id', sa.String(255), unique=True, nullable=False),
         sa.Column('direction', sa.Enum('inbound', 'outbound', name='calldirection'), nullable=False),
         sa.Column('status', sa.Enum('initiated', 'ringing', 'connected', 'in_progress', 'completed', 'failed', 'no_answer', 'busy', 'voicemail', 'transferred', 'escalated', 'dnc_blocked', 'policy_blocked', 'postponed', name='callstatus'), nullable=True),
         sa.Column('disposition', sa.Enum('resolved', 'transferred_to_human', 'escalation_required', 'callback_scheduled', 'information_provided', 'voicemail_left', 'no_answer', 'call_failed', 'wrong_number', 'decline', 'no_response', 'dnc_requested', name='disposition'), nullable=True),
@@ -57,7 +57,7 @@ def upgrade() -> None:
     )
     
     # Create indexes for call_sessions
-    op.create_index('idx_call_sessions_correlation', 'call_sessions', ['correlation_id'])
+    op.create_index('idx_call_sessions_correlation', 'call_sessions', ['voice_trigger_id'])
     op.create_index('idx_call_sessions_phone_status', 'call_sessions', ['phone_e164', 'status'])
     op.create_index('idx_call_sessions_created_at', 'call_sessions', ['created_at'])
     op.create_index('idx_call_sessions_disposition', 'call_sessions', ['disposition'])
@@ -68,7 +68,7 @@ def upgrade() -> None:
         sa.Column('id', postgresql.UUID(as_uuid=True), primary_key=True),
         sa.Column('call_session_id', postgresql.UUID(as_uuid=True), sa.ForeignKey('call_sessions.id'), nullable=True),
         sa.Column('event_type', sa.String(100), nullable=False, index=True),
-        sa.Column('correlation_id', sa.String(255), nullable=True, index=True),
+        sa.Column('voice_trigger_id', sa.String(255), nullable=True, index=True),
         sa.Column('details', postgresql.JSON, default=dict),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=True),
     )

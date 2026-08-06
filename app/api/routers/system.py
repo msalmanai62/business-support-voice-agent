@@ -37,7 +37,6 @@ async def get_system_config() -> Dict[str, Any]:
             "app_version": settings.APP_VERSION,
             "environment": settings.ENVIRONMENT,
             "log_level": settings.LOG_LEVEL,
-            "tenant_id": settings.TENANT_ID,
             "org_name": settings.ORG_NAME,
             "database": {
                 "host": settings.DB_HOST,
@@ -122,7 +121,7 @@ async def control_kill_switch(
         # Log the action
         db.log_audit_event(
             event_type="KILL_SWITCH_CHANGED",
-            correlation_id=None,
+            voice_trigger_id=None,
             details={
                 "action": action,
                 "new_state": new_state,

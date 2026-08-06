@@ -40,24 +40,6 @@ class CallStatus(PyEnum):
     POSTPONED = "postponed"
 
 
-class Disposition(PyEnum):
-    # Business support dispositions
-    RESOLVED = "resolved"
-    TRANSFERRED_TO_HUMAN = "transferred_to_human"
-    ESCALATION_REQUIRED = "escalation_required"
-    CALLBACK_SCHEDULED = "callback_scheduled"
-    INFORMATION_PROVIDED = "information_provided"
-    
-    # Common dispositions
-    VOICEMAIL_LEFT = "voicemail_left"
-    NO_ANSWER = "no_answer"
-    CALL_FAILED = "call_failed"
-    WRONG_NUMBER = "wrong_number"
-    DECLINE = "decline"
-    NO_RESPONSE = "no_response"
-    DNC_REQUESTED = "dnc_requested"
-
-
 class DocumentType(PyEnum):
     PDF = "pdf"
     TXT = "txt"
@@ -70,12 +52,11 @@ class CallSession(Base):
     __tablename__ = "call_sessions"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    correlation_id = Column(String(255), unique=True, nullable=False, index=True)
+    voice_trigger_id = Column(String(255), unique=True, nullable=False, index=True)
     
     # Call metadata
     direction = Column(SQLEnum(CallDirection, values_callable=lambda e: [m.value for m in e]), nullable=False)
     status = Column(SQLEnum(CallStatus, values_callable=lambda e: [m.value for m in e]), default=CallStatus.INITIATED)
-    disposition = Column(SQLEnum(Disposition, values_callable=lambda e: [m.value for m in e]), nullable=True)
     
     # Contact information
     phone_e164 = Column(String(50), nullable=False, index=True)
@@ -89,12 +70,6 @@ class CallSession(Base):
     # SIP trunk configuration
     sip_trunk_id = Column(String(255), nullable=True)
     room_name = Column(String(255), nullable=True)
-    
-    # Retry policy
-    max_attempts = Column(Integer, default=3)
-    attempt_number = Column(Integer, default=1)
-    retry_interval_minutes = Column(Integer, default=60)
-    timebox_hours = Column(Integer, default=48)
     
     # Timestamps
     first_attempt_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -129,7 +104,6 @@ class CallSession(Base):
     __table_args__ = (
         Index('idx_call_sessions_phone_status', 'phone_e164', 'status'),
         Index('idx_call_sessions_created_at', 'created_at'),
-        Index('idx_call_sessions_disposition', 'disposition'),
     )
 
 
@@ -141,7 +115,7 @@ class AuditLog(Base):
     call_session_id = Column(UUID(as_uuid=True), ForeignKey("call_sessions.id"), nullable=True)
     
     event_type = Column(String(100), nullable=False, index=True)
-    correlation_id = Column(String(255), nullable=True, index=True)
+    voice_trigger_id = Column(String(255), nullable=True, index=True)
     
     # Event details
     details = Column(JSON, default=dict)
@@ -285,9 +259,8 @@ class ContactInfo(BaseModel):
 
 
 class CallPolicy(BaseModel):
-    max_attempts: int = 3
-    retry_interval_minutes: int = 60
-    timebox_hours: int = 48
+    # Simplified policy - retry logic removed
+    context: Dict[str, Any] = Field(default_factory=dict)
 
 
 class VoiceTrigger(BaseModel):
@@ -295,17 +268,16 @@ class VoiceTrigger(BaseModel):
     contact: ContactInfo
     policy: CallPolicy = Field(default_factory=CallPolicy)
     sip_trunk_id: Optional[str] = None
-    attempt_number: int = 1
     context: Dict[str, Any] = Field(default_factory=dict)
-    correlation_id: str = Field(default="", description="Unique call identifier")
+    voice_trigger_id: str = Field(default="", description="Unique call identifier")
 
     def model_post_init(self, __context: Any) -> None:
-        """Generate correlation_id once after initialization if not provided"""
-        if not self.correlation_id:
+        """Generate voice_trigger_id once after initialization if not provided"""
+        if not self.voice_trigger_id:
             from datetime import datetime, timezone
             ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
             phone_clean = self.contact.phone_e164.replace('+', '') if self.contact.phone_e164 else 'unknown'
-            self.correlation_id = f"call-{phone_clean}-{ts}"
+            self.voice_trigger_id = f"call-{phone_clean}-{ts}"
 
     @property
     def is_outbound(self) -> bool:
@@ -321,8 +293,7 @@ class VoiceTrigger(BaseModel):
 class VoiceOutcome(BaseModel):
     """Outcome of a voice call"""
     event_type: str = "VOICE_OUTCOME"
-    correlation_id: str
-    disposition: Optional[str] = None
+    voice_trigger_id: str
     connected: bool = False
     voicemail_left: bool = False
     was_transferred: bool = False
