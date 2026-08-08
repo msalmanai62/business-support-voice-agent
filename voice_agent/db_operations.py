@@ -61,7 +61,7 @@ class CallSessionRepo:
         )
         session.add(session_obj)
         await session.flush()
-        logger.info(f"Created call session: {voice_trigger_id} (channel={channel.value})")
+        logger.info(f"Created call session: {voice_trigger_id} (channel={channel})")
         return session_obj
 
     @staticmethod
@@ -216,6 +216,9 @@ class CallSessionRepo:
         phone_filter: Optional[str] = None,
         status_filter: Optional[CallStatus] = None,
         channel_filter: Optional[CallChannel] = None,
+        direction_filter: Optional[CallDirection] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
     ) -> List[CallSession]:
         """Get recent calls with optional filters."""
         stmt = select(CallSession)
@@ -228,6 +231,15 @@ class CallSessionRepo:
 
         if channel_filter:
             stmt = stmt.where(CallSession.channel == channel_filter)
+
+        if direction_filter:
+            stmt = stmt.where(CallSession.direction == direction_filter)
+
+        if date_from:
+            stmt = stmt.where(CallSession.created_at >= date_from)
+
+        if date_to:
+            stmt = stmt.where(CallSession.created_at <= date_to)
 
         stmt = stmt.order_by(desc(CallSession.created_at)).offset(offset).limit(limit)
         result = await session.execute(stmt)

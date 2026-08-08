@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 import os
 
 from app.config.settings import get_settings
-from voice_agent.database import init_database, engine
+from voice_agent.database import init_database, async_engine, sync_engine
 from app.api.routers import calls, logs, dnc, knowledge_base, system
 
 # Configure logging
@@ -54,7 +54,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # Shutdown
     logger.info("Shutting down Voice Agent API...")
     try:
-        engine.dispose()
+        async_engine.dispose()
+        sync_engine.dispose()
         logger.info("Database connections closed")
     except Exception as e:
         logger.error(f"Error during shutdown: {e}")

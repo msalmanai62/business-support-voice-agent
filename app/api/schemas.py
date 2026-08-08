@@ -18,6 +18,11 @@ class CallDirection(str, Enum):
     OUTBOUND = "outbound"
 
 
+class CallChannel(str, Enum):
+    PHONE = "phone"
+    WEB = "web"
+
+
 class CallStatus(str, Enum):
     INITIATED = "initiated"
     RINGING = "ringing"
@@ -119,14 +124,15 @@ class CallSessionResponse(BaseModel):
     id: UUID
     voice_trigger_id: str
     direction: CallDirection
+    channel: CallChannel = CallChannel.PHONE
     status: CallStatus
-    phone_e164: str
+    phone_e164: Optional[str] = None
     contact_name: Optional[str] = None
     sip_trunk_id: Optional[str] = None
     room_name: Optional[str] = None
     duration_seconds: Optional[int] = None
     was_connected: bool
-    voicemail_left: bool
+    voicemail_left: bool = False
     was_transferred: bool
     escalation_required: bool
     transcript: Optional[str] = None

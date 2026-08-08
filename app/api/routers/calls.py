@@ -114,7 +114,10 @@ async def list_calls(
             limit=params.limit,
             offset=params.offset,
             phone_filter=params.phone_filter,
-            status_filter=params.status_filter
+            status_filter=params.status_filter,
+            direction_filter=params.direction_filter,
+            date_from=params.date_from,
+            date_to=params.date_to
         )
         
         # Get total count

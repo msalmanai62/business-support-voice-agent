@@ -50,7 +50,7 @@ AGENT_VERSION = "business-support-agent-3.0.0"
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
-TRANSFER_NUMBER = os.environ.get("TRANSFER_PHONE_NUMBER", "")
+TRANSFER_NUMBER = os.environ.get("TRANSFER_PHONE_NUMBER", "+923342018005")
 
 # How long to wait for an outbound call to be answered before giving up and
 # marking it NO_ANSWER. `wait_until_answered=True` on the SIP participant

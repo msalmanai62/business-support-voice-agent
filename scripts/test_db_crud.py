@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 load_dotenv(override=True)
 
-from voice_agent.models import CallDirection, CallStatus, DocumentType, CallSession
+from voice_agent.models import CallDirection, CallStatus, DocumentType, CallSession, CallChannel
 from voice_agent.database import get_async_db_session
 from voice_agent.db_operations import (
     CallSessionRepo, DNCRepo, AuditLogRepo, KnowledgeDocumentRepo, SystemConfigRepo
@@ -37,6 +37,7 @@ async def test_all_repos():
             session=db,
             voice_trigger_id="test-trigger-001",
             direction=CallDirection.OUTBOUND,
+            channel=CallChannel.PHONE,
             phone_e164="+1234567890",
             contact_name="Test User",
             sip_trunk_id="ST_test123",
