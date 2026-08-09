@@ -10,6 +10,7 @@ from typing import Optional, List, Dict, Any
 from voice_agent.database import get_async_db_session
 from voice_agent.consultation_db import ConsultationRepo
 from voice_agent.models import ConsultationStatus
+from voice_agent.phone_utils import format_phone_number
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,9 @@ async def schedule_consultation(
         notes: Optional notes for the consultation
     """
     try:
+        # Format phone number to E.164
+        formatted_phone = format_phone_number(phone_number)
+        
         # Parse date and time
         consultation_date_parsed = date.fromisoformat(consultation_date)
         start_time_parsed = time.fromisoformat(start_time)
@@ -62,7 +66,7 @@ async def schedule_consultation(
             # Create consultation
             consultation = await ConsultationRepo.create_consultation(
                 session=db,
-                phone_number=phone_number,
+                phone_number=formatted_phone,
                 topic=topic,
                 consultation_date=consultation_date_parsed,
                 start_time=start_time_parsed,
@@ -186,10 +190,13 @@ async def get_consultations(
         phone_number: User's phone number in E.164 format
     """
     try:
+        # Format phone number to E.164
+        formatted_phone = format_phone_number(phone_number)
+        
         async with get_async_db_session() as db:
             consultations = await ConsultationRepo.get_consultations_by_phone(
                 session=db,
-                phone_number=phone_number,
+                phone_number=formatted_phone,
                 status=ConsultationStatus.SCHEDULED,
                 from_date=date.today(),
             )

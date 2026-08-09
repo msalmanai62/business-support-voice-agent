@@ -38,6 +38,7 @@ from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
 from voice_agent.database import get_async_db_session
 from voice_agent.redis_client import check_kill_switch
 from voice_agent.transfer import detect_call_channel, transfer_to_human, find_sip_participant
+from voice_agent.phone_utils import format_phone_number, is_web_call
 from voice_agent import consultation_tools
 
 logger = logging.getLogger(__name__)
@@ -174,7 +175,7 @@ AVAILABLE TOOLS:
 10. end_call      - End the call
 
 CONSULTATION SCHEDULING:
-- For website interactions: Ask for phone number, topic, date, time, duration, and notes
+- For website interactions (web calls): Always ask for phone number first, then collect topic, date, time, duration, and notes
 - For inbound calls: Use phone number from call metadata, then ask for remaining details
 - For outbound calls: Use phone number from customer info, confirm if needed, then collect details
 - Ask questions one at a time, naturally
@@ -185,6 +186,7 @@ CONSULTATION SCHEDULING:
 - If unavailable, offer 3 nearest alternative slots
 - Confirm details before booking
 - Provide consultation ID after successful booking
+- Phone numbers must be in valid format (e.g., +15551234567 for US numbers)
 
 TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 """
@@ -390,8 +392,14 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             notes: str = "",
         ) -> str:
         """Schedule a consultation after checking availability."""
+        # Format phone number to E.164
+        try:
+            formatted_phone = format_phone_number(phone_number)
+        except ValueError as e:
+            return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
+        
         return await consultation_tools.schedule_consultation(
-            phone_number=phone_number,
+            phone_number=formatted_phone,
             topic=topic,
             consultation_date=consultation_date,
             start_time=start_time,
@@ -444,7 +452,13 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             phone_number: str,
         ) -> str:
         """Get consultations for a phone number."""
-        return await consultation_tools.get_consultations(phone_number=phone_number)
+        # Format phone number to E.164
+        try:
+            formatted_phone = format_phone_number(phone_number)
+        except ValueError as e:
+            return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
+        
+        return await consultation_tools.get_consultations(phone_number=formatted_phone)
 
     @agents.function_tool(
         description="Update an existing consultation (reschedule or change details). Requires the consultation ID and the fields to update. All times are in UTC."
@@ -715,7 +729,7 @@ async def business_support_agent(ctx: agents.JobContext):
                 return
             logger.warning("No job metadata provided -- using dev-mode test fallback")
             metadata = {
-                "contact": ContactInfo(phone_e164="+1234567890", name="Test User").model_dump(),
+                "contact": ContactInfo(phone_e164=None, name="Test User").model_dump(),
                 "context": {"test": True},
             }
 
@@ -729,7 +743,7 @@ async def business_support_agent(ctx: agents.JobContext):
             return
         logger.warning("Falling back to dev-mode test data after metadata parse failure")
         voice_trigger = VoiceTrigger(
-            contact=ContactInfo(phone_e164="+1234567890", name="Test User"),
+            contact=ContactInfo(phone_e164=None, name="Test User"),
             context={"test": True},
         )
 
