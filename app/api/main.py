@@ -23,7 +23,7 @@ import os
 
 from app.config.settings import get_settings
 from voice_agent.database import init_database, async_engine, sync_engine
-from app.api.routers import calls, logs, dnc, knowledge_base, system
+from app.api.routers import calls, logs, dnc, knowledge_base, system, consultations
 
 # Configure logging
 logging.basicConfig(
@@ -135,6 +135,12 @@ app.include_router(
     system.router,
     prefix="/api/v1/system",
     tags=["system"],
+)
+
+app.include_router(
+    consultations.router,
+    prefix="/api/v1",
+    tags=["consultations"],
 )
 
 

@@ -80,10 +80,11 @@ async def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
 _vector_stores = {}
 
 
-async def get_vector_store(source_tag: Optional[str] = None) -> PineconeVectorStore:
+async def get_vector_store() -> PineconeVectorStore:
     """
     Get or create the shared Pinecone vector store (async/non-blocking).
     Caches the store so the same instance is reused within a process.
+    Always uses the 'default' namespace.
     """
     namespace = "default"
     if namespace in _vector_stores:
@@ -240,7 +241,7 @@ async def ingest_documents(
     vectors_added = 0
     if all_docs:
         try:
-            vector_store = await get_vector_store(source_tag)
+            vector_store = await get_vector_store()
             # add_documents is blocking/sync for network request, run in thread pool
             await asyncio.to_thread(vector_store.add_documents, all_docs)
             vectors_added = len(all_docs)
@@ -265,7 +266,7 @@ async def query_knowledge_base(
     k: int = 5,
     source_tag: Optional[str] = None,
     metadata_filters: Optional[Dict[str, Any]] = None,
-    min_score: float = 0.7
+    min_score: float = 0.4
 ) -> List[Dict[str, Any]]:
     """
     Query the knowledge base for relevant documents (async/non-blocking).
@@ -273,7 +274,7 @@ async def query_knowledge_base(
     Args:
         query: Search query string
         k: Number of results to return
-        source_tag: Filter by source type
+        source_tag: Filter by source type (used for metadata filtering, not namespace)
         metadata_filters: Additional metadata filters
         min_score: Minimum similarity score threshold
         
@@ -282,10 +283,12 @@ async def query_knowledge_base(
     """
     
     try:
-        vector_store = await get_vector_store(source_tag)
+        vector_store = await get_vector_store()
         
         # Build filter dictionary
         filter_dict = {}
+        if source_tag:
+            filter_dict["source_tag"] = source_tag
         if metadata_filters:
             filter_dict.update(metadata_filters)
         

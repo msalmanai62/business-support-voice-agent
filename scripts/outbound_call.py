@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 
 from voice_agent.models import (
     VoiceTrigger, ContactInfo,
-    CallDirection, CallStatus
+    CallDirection, CallStatus, CallChannel
 )
 from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
 from voice_agent.database import get_async_db_session
@@ -60,6 +60,7 @@ def create_voice_trigger(
             name=contact_name
         ),
         sip_trunk_id=sip_trunk_id or SIP_TRUNK_ID,
+        channel=CallChannel.PHONE,
         context=context or {
             "org_name": os.environ.get("ORG_NAME", "Business Support"),
             "callback_number": os.environ.get("CALLBACK_NUMBER", ""),
@@ -156,7 +157,7 @@ async def initiate_outbound_call_async(
         async with get_async_db_session() as db:
             session = await CallSessionRepo.create_call_session(
                 session=db,
-                channel="phone",
+                channel=CallChannel.PHONE,
                 voice_trigger_id=trigger.voice_trigger_id,
                 direction=CallDirection.OUTBOUND,
                 phone_e164=phone_number,

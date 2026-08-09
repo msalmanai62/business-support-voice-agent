@@ -20,6 +20,7 @@ from app.api.schemas import (
     CallFilterParams,
     CallDirection,
     CallStatus,
+    CallChannel,
 )
 from app.api.dependencies import get_async_db_session
 from voice_agent.db_operations import CallSessionRepo, DNCRepo
@@ -116,6 +117,7 @@ async def list_calls(
             phone_filter=params.phone_filter,
             status_filter=params.status_filter,
             direction_filter=params.direction_filter,
+            channel_filter=params.channel_filter,
             date_from=params.date_from,
             date_to=params.date_to
         )
@@ -132,6 +134,9 @@ async def list_calls(
             
         if params.direction_filter:
             count_stmt = count_stmt.where(CallSessionModel.direction == params.direction_filter)
+        
+        if params.channel_filter:
+            count_stmt = count_stmt.where(CallSessionModel.channel == params.channel_filter)
         
         if params.date_from:
             count_stmt = count_stmt.where(CallSessionModel.created_at >= params.date_from)

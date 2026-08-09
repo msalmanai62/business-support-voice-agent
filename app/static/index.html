@@ -47,6 +47,10 @@
                     <i class="fas fa-book"></i>
                     <span>Knowledge Base</span>
                 </a>
+                <a href="#consultations" class="nav-item" data-page="consultations">
+                    <i class="fas fa-calendar-alt"></i>
+                    <span>Consultations</span>
+                </a>
                 <a href="#system" class="nav-item" data-page="system">
                     <i class="fas fa-cog"></i>
                     <span>System</span>
@@ -240,6 +244,13 @@
                                     </select>
                                 </div>
                                 <div class="filter-group">
+                                    <select class="form-select" id="channelFilter">
+                                        <option value="">All Channels</option>
+                                        <option value="phone">Phone</option>
+                                        <option value="web">Web</option>
+                                    </select>
+                                </div>
+                                <div class="filter-group">
                                     <input type="date" class="form-input" id="dateFrom" placeholder="From">
                                 </div>
                                 <div class="filter-group">
@@ -257,6 +268,7 @@
                                             <th>Status</th>
                                             <th>Disposition</th>
                                             <th>Direction</th>
+                                            <th>Channel</th>
                                             <th>Duration</th>
                                             <th>Created</th>
                                             <th>Actions</th>
@@ -700,6 +712,113 @@
                                         <div class="progress-fill" id="progressFill"></div>
                                     </div>
                                     <span class="progress-text" id="progressText">Uploading...</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Consultations Page -->
+                <div class="page hidden" id="consultations-page">
+                    <div class="page-header">
+                        <h2>Consultation Management</h2>
+                        <button class="btn btn-primary" id="createConsultationBtn">
+                            <i class="fas fa-plus"></i> Create Consultation
+                        </button>
+                    </div>
+                    
+                    <div class="consultations-grid">
+                        <!-- Consultations List -->
+                        <div class="card">
+                            <div class="card-header">
+                                <h3>Consultations</h3>
+                                <div class="card-actions">
+                                    <button class="btn btn-sm btn-secondary" id="refreshConsultations">
+                                        <i class="fas fa-sync"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="card-body">
+                                <!-- Filters -->
+                                <div class="filters">
+                                    <div class="filter-group">
+                                        <input type="text" class="form-input" id="consultationPhoneFilter" placeholder="Phone number">
+                                    </div>
+                                    <div class="filter-group">
+                                        <select class="form-select" id="consultationStatusFilter">
+                                            <option value="">All Statuses</option>
+                                            <option value="scheduled">Scheduled</option>
+                                            <option value="cancelled">Cancelled</option>
+                                            <option value="completed">Completed</option>
+                                            <option value="rescheduled">Rescheduled</option>
+                                            <option value="no_show">No Show</option>
+                                        </select>
+                                    </div>
+                                    <div class="filter-group">
+                                        <input type="date" class="form-input" id="consultationDateFrom" placeholder="From">
+                                    </div>
+                                    <div class="filter-group">
+                                        <input type="date" class="form-input" id="consultationDateTo" placeholder="To">
+                                    </div>
+                                </div>
+                                
+                                <!-- Consultations Table -->
+                                <div class="table-container">
+                                    <table class="data-table" id="consultationsTable">
+                                        <thead>
+                                            <tr>
+                                                <th>ID</th>
+                                                <th>Phone</th>
+                                                <th>Topic</th>
+                                                <th>Date</th>
+                                                <th>Time</th>
+                                                <th>Duration</th>
+                                                <th>Status</th>
+                                                <th>Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="consultationsTableBody">
+                                            <tr><td colspan="8" class="text-center">Loading...</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                                
+                                <!-- Pagination -->
+                                <div class="pagination" id="consultationsPagination">
+                                    <button class="btn btn-sm" id="consultationsPrevPage" disabled>
+                                        <i class="fas fa-chevron-left"></i>
+                                    </button>
+                                    <span class="page-info">Page <span id="consultationsCurrentPage">1</span></span>
+                                    <button class="btn btn-sm" id="consultationsNextPage">
+                                        <i class="fas fa-chevron-right"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- Business Hours -->
+                        <div class="card">
+                            <div class="card-header">
+                                <h3>Business Hours</h3>
+                            </div>
+                            <div class="card-body">
+                                <div class="business-hours-list" id="businessHoursList">
+                                    <p>Loading business hours...</p>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- Holidays -->
+                        <div class="card">
+                            <div class="card-header">
+                                <h3>Holidays</h3>
+                                <button class="btn btn-sm btn-primary" id="addHolidayBtn">
+                                    <i class="fas fa-plus"></i> Add Holiday
+                                </button>
+                            </div>
+                            <div class="card-body">
+                                <div class="holidays-list" id="holidaysList">
+                                    <p>Loading holidays...</p>
                                 </div>
                             </div>
                         </div>

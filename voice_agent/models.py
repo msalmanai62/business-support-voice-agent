@@ -4,13 +4,13 @@ PostgreSQL-backed, async-first.
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, time, date
 from enum import Enum as PyEnum
 from typing import Optional, Dict, Any
 
 from sqlalchemy import (
     Column, String, Integer, Boolean, DateTime, Text,
-    ForeignKey, JSON, Index, Float, Enum as SQLEnum, UniqueConstraint
+    ForeignKey, JSON, Index, Float, Enum as SQLEnum, UniqueConstraint, Time, Date
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import declarative_base, relationship
@@ -277,8 +277,12 @@ class ContactInfo(BaseModel):
 
 class VoiceTrigger(BaseModel):
     """
-    Trigger for a voice session (phone call or web session).
-
+    Trigger for initiating outbound voice calls only.
+    
+    VoiceTrigger is specifically designed for outbound call initiation.
+    For inbound calls and web sessions, the agent detects direction automatically
+    based on the actual call context (SIP participant presence, trunk ID, etc.).
+    
     `channel` is a dispatcher *hint* (e.g. the frontend/dialer sets it when
     creating the job). The agent does not trust it blindly -- it verifies /
     corrects it at runtime against the actual LiveKit room participants
@@ -301,12 +305,6 @@ class VoiceTrigger(BaseModel):
                 else "web"
             )
             self.voice_trigger_id = f"call-{identifier}-{ts}"
-
-    @property
-    def is_outbound(self) -> bool:
-        """Outbound telephony calls have both a phone number and a SIP trunk.
-        Web sessions and inbound telephony calls fall through to inbound."""
-        return bool(self.contact.phone_e164 and self.sip_trunk_id)
 
     class Config:
         json_encoders = {
@@ -339,3 +337,104 @@ class AuditInfo(BaseModel):
     agent_version: str
     transcript_hash: str
     recording_enabled: bool = False
+
+
+# ==================== Consultation Models ====================
+
+class ConsultationStatus(PyEnum):
+    """Status of a consultation appointment."""
+    SCHEDULED = "scheduled"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    RESCHEDULED = "rescheduled"
+    NO_SHOW = "no_show"
+
+
+class ConsultationDuration(PyEnum):
+    """Allowed consultation durations in minutes."""
+    MINUTES_15 = 15
+    MINUTES_30 = 30
+    MINUTES_60 = 60
+
+
+class Consultation(Base):
+    """
+    Consultation appointment model.
+    Stores scheduled consultations with all relevant details.
+    """
+    __tablename__ = "consultations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    consultation_id = Column(String(50), unique=True, nullable=False, index=True)
+    phone_number = Column(String(20), nullable=False, index=True)
+    topic = Column(String(500), nullable=False)
+    
+    # Date and time fields
+    consultation_date = Column(Date, nullable=False, index=True)
+    start_time = Column(Time, nullable=False)
+    end_time = Column(Time, nullable=False)
+    duration_minutes = Column(Integer, nullable=False)
+    
+    # Timezone for the consultation (e.g., "America/New_York")
+    timezone = Column(String(50), nullable=False, default="UTC")
+    
+    # Additional information
+    notes = Column(Text, nullable=True)
+    status = Column(SQLEnum(ConsultationStatus), default=ConsultationStatus.SCHEDULED, nullable=False, index=True)
+    
+    # Metadata
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    
+    # Optional: Link to call session if consultation was created during a call
+    call_session_id = Column(UUID(as_uuid=True), ForeignKey("call_sessions.id"), nullable=True)
+    
+    # Indexes for common queries
+    __table_args__ = (
+        Index("idx_consultations_phone_date", "phone_number", "consultation_date"),
+        Index("idx_consultations_status_date", "status", "consultation_date"),
+    )
+
+
+class BusinessHours(Base):
+    """
+    Configurable business hours for consultations.
+    Supports different hours per day of week.
+    """
+    __tablename__ = "business_hours"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    day_of_week = Column(Integer, nullable=False)  # 0=Monday, 6=Sunday
+    start_time = Column(Time, nullable=False, default=time(9, 0))  # 9:00 AM
+    end_time = Column(Time, nullable=False, default=time(17, 0))  # 5:00 PM
+    is_available = Column(Boolean, default=True, nullable=False)
+    
+    # Timezone for these hours
+    timezone = Column(String(50), nullable=False, default="UTC")
+    
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    
+    __table_args__ = (
+        UniqueConstraint("day_of_week", "timezone", name="uq_business_hours_day_tz"),
+    )
+
+
+class Holiday(Base):
+    """
+    Holiday or blocked dates when consultations cannot be scheduled.
+    """
+    __tablename__ = "holidays"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(200), nullable=False)
+    holiday_date = Column(Date, nullable=False, unique=True, index=True)
+    is_recurring = Column(Boolean, default=False, nullable=False)  # If True, repeats every year
+    
+    # Optional: Specific time blocks (e.g., half-day)
+    start_time = Column(Time, nullable=True)
+    end_time = Column(Time, nullable=True)
+    
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)

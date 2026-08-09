@@ -2,7 +2,7 @@
 Pydantic Schemas for API Request/Response Validation
 """
 
-from datetime import datetime
+from datetime import datetime, date, time
 from decimal import Decimal
 from enum import Enum
 from typing import Optional, List, Dict, Any, Literal
@@ -73,8 +73,8 @@ class ErrorResponse(BaseModel):
 # ==================== Call Schemas ====================
 
 class ContactInfo(BaseModel):
-    """Contact information for a call."""
-    phone_e164: str = Field(..., description="Phone number in E.164 format (e.g., +15551234567)")
+    """Contact information for a call. Phone number is optional for web sessions."""
+    phone_e164: Optional[str] = Field(None, description="Phone number in E.164 format (e.g., +15551234567). Required for phone calls, optional for web sessions.")
     name: Optional[str] = Field(None, description="Contact name")
     call_window_start: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$", description="Call window start time (HH:MM)")
     call_window_end: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$", description="Call window end time (HH:MM)")
@@ -87,6 +87,14 @@ class OutboundCallRequest(BaseModel):
     context: Dict[str, Any] = Field(default_factory=dict, description="Additional context for the call")
     sip_trunk_id: Optional[str] = Field(None, description="SIP trunk ID (uses default if not provided)")
     skip_validation: bool = Field(False, description="Skip call window validation")
+    
+    @field_validator('contact')
+    @classmethod
+    def validate_phone_for_outbound(cls, v: ContactInfo) -> ContactInfo:
+        """Phone number is required for outbound calls."""
+        if not v.phone_e164:
+            raise ValueError("Phone number is required for outbound calls")
+        return v
     
     model_config = ConfigDict(
         json_schema_extra={
@@ -174,6 +182,7 @@ class CallFilterParams(PaginationParams):
     phone_filter: Optional[str] = Field(None, description="Filter by phone number (partial match)")
     status_filter: Optional[CallStatus] = Field(None, description="Filter by call status")
     direction_filter: Optional[CallDirection] = Field(None, description="Filter by call direction")
+    channel_filter: Optional[CallChannel] = Field(None, description="Filter by call channel (phone/web)")
     date_from: Optional[datetime] = Field(None, description="Filter calls from this date")
     date_to: Optional[datetime] = Field(None, description="Filter calls to this date")
 
@@ -363,3 +372,178 @@ class KillSwitchStatus(BaseModel):
     """Kill switch status response."""
     enabled: bool
     message: str
+
+
+# ==================== Consultation Schemas ====================
+
+class ConsultationStatus(str, Enum):
+    """Status of a consultation."""
+    SCHEDULED = "scheduled"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+    RESCHEDULED = "rescheduled"
+    NO_SHOW = "no_show"
+
+
+class ConsultationDuration(str, Enum):
+    """Allowed consultation durations."""
+    MINUTES_15 = "15"
+    MINUTES_30 = "30"
+    MINUTES_60 = "60"
+
+
+class CreateConsultationRequest(BaseModel):
+    """Request to create a consultation."""
+    phone_number: str = Field(..., description="Phone number in E.164 format")
+    topic: str = Field(..., min_length=1, max_length=500, description="Consultation topic/reason")
+    consultation_date: date = Field(..., description="Date of the consultation")
+    start_time: time = Field(..., description="Start time")
+    duration_minutes: int = Field(..., ge=15, le=60, description="Duration in minutes (15, 30, or 60)")
+    timezone: str = Field("UTC", description="Timezone (e.g., America/New_York)")
+    notes: Optional[str] = Field(None, description="Optional notes")
+    
+    @field_validator('duration_minutes')
+    @classmethod
+    def validate_duration(cls, v: int) -> int:
+        """Ensure duration is one of the allowed values."""
+        if v not in [15, 30, 60]:
+            raise ValueError("Duration must be 15, 30, or 60 minutes")
+        return v
+    
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "phone_number": "+15551234567",
+                "topic": "AI automation consultation",
+                "consultation_date": "2024-08-15",
+                "start_time": "10:00:00",
+                "duration_minutes": 30,
+                "timezone": "America/New_York",
+                "notes": "Discuss implementation strategy"
+            }
+        }
+    )
+
+
+class UpdateConsultationRequest(BaseModel):
+    """Request to update a consultation."""
+    topic: Optional[str] = Field(None, min_length=1, max_length=500)
+    consultation_date: Optional[date] = None
+    start_time: Optional[time] = None
+    duration_minutes: Optional[int] = Field(None, ge=15, le=60)
+    timezone: Optional[str] = None
+    notes: Optional[str] = None
+    status: Optional[ConsultationStatus] = None
+    
+    @field_validator('duration_minutes')
+    @classmethod
+    def validate_duration(cls, v: Optional[int]) -> Optional[int]:
+        """Ensure duration is one of the allowed values if provided."""
+        if v is not None and v not in [15, 30, 60]:
+            raise ValueError("Duration must be 15, 30, or 60 minutes")
+        return v
+
+
+class ConsultationResponse(BaseModel):
+    """Consultation response."""
+    model_config = ConfigDict(from_attributes=True)
+    
+    id: UUID
+    consultation_id: str
+    phone_number: str
+    topic: str
+    consultation_date: date
+    start_time: time
+    end_time: time
+    duration_minutes: int
+    timezone: str
+    notes: Optional[str]
+    status: ConsultationStatus
+    created_at: datetime
+    updated_at: datetime
+    call_session_id: Optional[UUID]
+
+
+class AvailabilityCheckRequest(BaseModel):
+    """Request to check availability."""
+    consultation_date: date = Field(..., description="Date to check")
+    start_time: time = Field(..., description="Start time")
+    duration_minutes: int = Field(..., ge=15, le=60, description="Duration in minutes")
+    timezone: str = Field("UTC", description="Timezone")
+    exclude_consultation_id: Optional[str] = Field(None, description="Exclude this consultation from conflict check")
+
+
+class AvailabilityCheckResponse(BaseModel):
+    """Availability check response."""
+    is_available: bool
+    reason: str
+
+
+class FindAvailableSlotsRequest(BaseModel):
+    """Request to find available slots."""
+    requested_date: date = Field(..., description="Preferred date")
+    requested_time: time = Field(..., description="Preferred time")
+    duration_minutes: int = Field(..., ge=15, le=60, description="Duration in minutes")
+    timezone: str = Field("UTC", description="Timezone")
+    num_slots: int = Field(3, ge=1, le=10, description="Number of slots to return")
+    search_days: int = Field(7, ge=1, le=30, description="Number of days to search")
+
+
+class AvailableSlot(BaseModel):
+    """Available time slot."""
+    date: str
+    start_time: str
+    end_time: str
+    duration_minutes: int
+    timezone: str
+
+
+class FindAvailableSlotsResponse(BaseModel):
+    """Response with available slots."""
+    slots: List[AvailableSlot]
+
+
+class BusinessHoursRequest(BaseModel):
+    """Request to set business hours."""
+    day_of_week: int = Field(..., ge=0, le=6, description="Day of week (0=Monday, 6=Sunday)")
+    start_time: time = Field(..., description="Business hours start")
+    end_time: time = Field(..., description="Business hours end")
+    timezone: str = Field("UTC", description="Timezone")
+    is_available: bool = Field(True, description="Whether this day is available")
+
+
+class BusinessHoursResponse(BaseModel):
+    """Business hours response."""
+    model_config = ConfigDict(from_attributes=True)
+    
+    id: UUID
+    day_of_week: int
+    start_time: time
+    end_time: time
+    timezone: str
+    is_available: bool
+
+
+class HolidayRequest(BaseModel):
+    """Request to create a holiday."""
+    name: str = Field(..., min_length=1, max_length=200)
+    holiday_date: date = Field(..., description="Holiday date")
+    is_recurring: bool = Field(False, description="Whether this holiday recurs annually")
+    start_time: Optional[time] = Field(None, description="Start time for partial-day holidays")
+    end_time: Optional[time] = Field(None, description="End time for partial-day holidays")
+    notes: Optional[str] = Field(None)
+
+
+class HolidayResponse(BaseModel):
+    """Holiday response."""
+    model_config = ConfigDict(from_attributes=True)
+    
+    id: UUID
+    name: str
+    holiday_date: date
+    is_recurring: bool
+    start_time: Optional[time]
+    end_time: Optional[time]
+    notes: Optional[str]
+    created_at: datetime
+    updated_at: datetime

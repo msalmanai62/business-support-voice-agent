@@ -37,7 +37,8 @@ from voice_agent.models import (
 from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
 from voice_agent.database import get_async_db_session
 from voice_agent.redis_client import check_kill_switch
-from voice_agent.transfer import detect_call_channel, transfer_to_human
+from voice_agent.transfer import detect_call_channel, transfer_to_human, find_sip_participant
+from voice_agent import consultation_tools
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +98,6 @@ WHEN TO TRANSFER TO HUMAN:
 - Customer is frustrated or requests escalation
 - Issues not covered in the knowledge base after checking
 
-PHI/SECURITY GUIDELINES:
-- Never share sensitive customer information
-- Do not ask for passwords or full credit card numbers
-- Direct customers to secure channels for sensitive operations
-- If asked about specific account details you don't have, offer to transfer
-
 HOW TO END THE CALL (CRITICAL):
 - For transfers: Use transfer_call tool -- it handles the full transfer flow.
 - For DNC requests: Use add_to_dnc first, then end_call.
@@ -121,11 +116,12 @@ class BusinessSupportAgent(Agent):
         voice_trigger: VoiceTrigger,
         call_session_id: UUID,
         channel: CallChannel,
+        direction: CallDirection,
     ):
         self.voice_trigger = voice_trigger
         self.call_session_id = call_session_id
         self.channel = channel
-        self.direction = CallDirection.OUTBOUND if voice_trigger.is_outbound else CallDirection.INBOUND
+        self.direction = direction
 
         # Call state
         self.connected = False
@@ -169,7 +165,26 @@ AVAILABLE TOOLS:
 1. rag_query    - Query the knowledge base to answer customer questions
 2. transfer_call - Transfer the call to a human representative (phone only; flags escalation otherwise)
 3. add_to_dnc    - Add number to Do Not Call list when customer requests it
-4. end_call      - End the call
+4. schedule_consultation - Schedule a new consultation (collects phone, topic, date, time, duration)
+5. check_availability - Check if a time slot is available for booking
+6. find_available_slots - Find nearest available time slots around a preferred time
+7. get_consultations - Get the user's upcoming consultations by phone number
+8. update_consultation - Update/reschedule an existing consultation
+9. cancel_consultation - Cancel an existing consultation
+10. end_call      - End the call
+
+CONSULTATION SCHEDULING:
+- For website interactions: Ask for phone number, topic, date, time, duration, and notes
+- For inbound calls: Use phone number from call metadata, then ask for remaining details
+- For outbound calls: Use phone number from customer info, confirm if needed, then collect details
+- Ask questions one at a time, naturally
+- Duration options: 15 minutes, 30 minutes, 1 hour
+- Business hours: 9:00 AM - 5:00 PM (configurable)
+- All times are in UTC - do not ask for timezone
+- Always check availability before booking
+- If unavailable, offer 3 nearest alternative slots
+- Confirm details before booking
+- Provide consultation ID after successful booking
 
 TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 """
@@ -362,6 +377,108 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             "Now please end the call."
         )
 
+    @agents.function_tool(
+        description="Schedule a new consultation for the user. Collects phone number, topic, date, time, duration, and notes. Always checks availability before booking. All times are in UTC."
+    )
+    async def schedule_consultation(
+            self,
+            phone_number: str,
+            topic: str,
+            consultation_date: str,
+            start_time: str,
+            duration_minutes: int,
+            notes: str = "",
+        ) -> str:
+        """Schedule a consultation after checking availability."""
+        return await consultation_tools.schedule_consultation(
+            phone_number=phone_number,
+            topic=topic,
+            consultation_date=consultation_date,
+            start_time=start_time,
+            duration_minutes=duration_minutes,
+            timezone="UTC",
+            notes=notes,
+        )
+
+    @agents.function_tool(
+        description="Check if a specific time slot is available for booking. Returns whether the slot is available and the reason if not. All times are in UTC."
+    )
+    async def check_availability(
+            self,
+            consultation_date: str,
+            start_time: str,
+            duration_minutes: int,
+        ) -> str:
+        """Check availability for a specific time slot."""
+        return await consultation_tools.check_availability(
+            consultation_date=consultation_date,
+            start_time=start_time,
+            duration_minutes=duration_minutes,
+            timezone="UTC",
+        )
+
+    @agents.function_tool(
+        description="Find the nearest available time slots around a preferred date and time. Returns a list of available alternatives. All times are in UTC."
+    )
+    async def find_available_slots(
+            self,
+            requested_date: str,
+            requested_time: str,
+            duration_minutes: int,
+            num_slots: int = 3,
+        ) -> str:
+        """Find available time slots near the requested time."""
+        return await consultation_tools.find_available_slots(
+            requested_date=requested_date,
+            requested_time=requested_time,
+            duration_minutes=duration_minutes,
+            timezone="UTC",
+            num_slots=num_slots,
+        )
+
+    @agents.function_tool(
+        description="Get the user's upcoming consultations by phone number. Returns a list of scheduled consultations."
+    )
+    async def get_consultations(
+            self,
+            phone_number: str,
+        ) -> str:
+        """Get consultations for a phone number."""
+        return await consultation_tools.get_consultations(phone_number=phone_number)
+
+    @agents.function_tool(
+        description="Update an existing consultation (reschedule or change details). Requires the consultation ID and the fields to update. All times are in UTC."
+    )
+    async def update_consultation(
+            self,
+            consultation_id: str,
+            new_date: str = "",
+            new_time: str = "",
+            new_duration: int = 0,
+            new_topic: str = "",
+            new_notes: str = "",
+        ) -> str:
+        """Update an existing consultation."""
+        return await consultation_tools.update_consultation(
+            consultation_id=consultation_id,
+            new_date=new_date,
+            new_time=new_time,
+            new_duration=new_duration,
+            new_topic=new_topic,
+            new_notes=new_notes,
+            timezone="UTC",
+        )
+
+    @agents.function_tool(
+        description="Cancel an existing consultation by its ID."
+    )
+    async def cancel_consultation(
+            self,
+            consultation_id: str,
+        ) -> str:
+        """Cancel a consultation."""
+        return await consultation_tools.cancel_consultation(consultation_id=consultation_id)
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -482,6 +599,11 @@ async def get_or_create_call_session(
                 voice_trigger_id=voice_trigger.voice_trigger_id,
                 channel=channel,
             )
+            # Update phone number if it was extracted from SIP participant (inbound calls)
+            if voice_trigger.contact.phone_e164 and existing.phone_e164 != voice_trigger.contact.phone_e164:
+                existing.phone_e164 = voice_trigger.contact.phone_e164
+                await db.flush()
+                logger.info(f"Updated phone number for existing session: {voice_trigger.contact.phone_e164}")
             logger.info(f"Using existing call session: {call_session_id}")
         else:
             session_record = await CallSessionRepo.create_call_session(
@@ -503,7 +625,7 @@ async def get_or_create_call_session(
             event_type="AGENT_INITIATED",
             voice_trigger_id=voice_trigger.voice_trigger_id,
             call_session_id=call_session_id,
-            details={"direction": direction.value, "channel": channel.value, "room_name": room_name},
+            details={"direction": direction.value, "channel": channel.value, "room_name": room_name, "phone": voice_trigger.contact.phone_e164},
         )
 
     return call_session_id
@@ -611,7 +733,15 @@ async def business_support_agent(ctx: agents.JobContext):
             context={"test": True},
         )
 
-    direction = CallDirection.OUTBOUND if voice_trigger.is_outbound else CallDirection.INBOUND
+    # Auto-detect call direction based on context
+    # VoiceTrigger is for outbound calls, but we also handle inbound/web sessions
+    if voice_trigger.sip_trunk_id and voice_trigger.contact.phone_e164:
+        # Outbound call: has trunk ID and phone number (from VoiceTrigger)
+        direction = CallDirection.OUTBOUND
+    else:
+        # Inbound call or web session: no trunk ID or no phone number
+        direction = CallDirection.INBOUND
+    
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
 
@@ -640,7 +770,7 @@ async def business_support_agent(ctx: agents.JobContext):
     if direction == CallDirection.OUTBOUND and sip_trunk_id:
         channel = CallChannel.PHONE
         call_session_id = await get_or_create_call_session(voice_trigger, direction, channel, ctx.room.name)
-        agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel)
+        agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel, direction)
 
         logger.info(
             f"Placing outbound call to {phone_number} via trunk {sip_trunk_id} "
@@ -722,8 +852,21 @@ async def business_support_agent(ctx: agents.JobContext):
             )
 
         channel = detect_call_channel(ctx.room)
+        
+        # For inbound phone calls, extract actual caller number from SIP participant
+        if direction == CallDirection.INBOUND and channel == CallChannel.PHONE:
+            sip_participant = find_sip_participant(ctx.room)
+            if sip_participant and hasattr(sip_participant, 'attributes'):
+                # Try to get phone number from SIP participant attributes
+                actual_phone = sip_participant.attributes.get('phone') or sip_participant.attributes.get('phoneNumber')
+                if actual_phone:
+                    logger.info(f"Extracted actual caller phone from SIP participant: {actual_phone}")
+                    # Update voice trigger with actual phone number
+                    voice_trigger.contact.phone_e164 = actual_phone
+                    phone_number = actual_phone
+        
         call_session_id = await get_or_create_call_session(voice_trigger, direction, channel, ctx.room.name)
-        agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel)
+        agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel, direction)
         agent_handler.connected = True
 
     # ------------------------------------------------------------------

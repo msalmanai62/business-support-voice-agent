@@ -488,7 +488,7 @@ const calls = {
         const tbody = document.getElementById('callsTableBody');
         
         if (state.calls.items.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="8" class="text-center">No calls found</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="9" class="text-center">No calls found</td></tr>';
             return;
         }
         
@@ -499,6 +499,7 @@ const calls = {
                 <td><span class="status-badge ${utils.getStatusClass(call.status)}">${call.status}</span></td>
                 <td>${call.disposition || '-'}</td>
                 <td>${call.direction}</td>
+                <td><span class="channel-badge ${call.channel}">${call.channel}</span></td>
                 <td>${utils.formatDuration(call.duration_seconds)}</td>
                 <td>${utils.formatRelativeTime(call.created_at)}</td>
                 <td>
@@ -524,6 +525,7 @@ const calls = {
                 status_filter: document.getElementById('statusFilter').value,
                 disposition_filter: document.getElementById('dispositionFilter').value,
                 direction_filter: document.getElementById('directionFilter').value,
+                channel_filter: document.getElementById('channelFilter').value,
                 date_from: document.getElementById('dateFrom').value,
                 date_to: document.getElementById('dateTo').value
             };
@@ -531,14 +533,14 @@ const calls = {
             this.fetchCalls();
         }, 300);
         
-        ['phoneFilter', 'statusFilter', 'dispositionFilter', 'directionFilter', 'dateFrom', 'dateTo']
+        ['phoneFilter', 'statusFilter', 'dispositionFilter', 'directionFilter', 'channelFilter', 'dateFrom', 'dateTo']
             .forEach(id => {
                 document.getElementById(id)?.addEventListener('change', applyFilters);
                 document.getElementById(id)?.addEventListener('input', applyFilters);
             });
         
         document.getElementById('resetFilters')?.addEventListener('click', () => {
-            ['phoneFilter', 'statusFilter', 'dispositionFilter', 'directionFilter', 'dateFrom', 'dateTo']
+            ['phoneFilter', 'statusFilter', 'dispositionFilter', 'directionFilter', 'channelFilter', 'dateFrom', 'dateTo']
                 .forEach(id => document.getElementById(id).value = '');
             state.calls.filters = {};
             state.calls.page = 1;
@@ -1547,6 +1549,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Initialize modules
     dashboard.init();
     outboundCall.init();
+    consultations.init();
     system.init();
     
     // Close modals on outside click
@@ -1597,7 +1600,165 @@ document.addEventListener('DOMContentLoaded', () => {
     }, CONFIG.REFRESH_INTERVAL);
 });
 
+// ============================================
+// Consultations Module
+// ============================================
+const consultations = {
+    items: [],
+    page: 1,
+    limit: 10,
+    filters: {},
+    
+    init() {
+        this.setupEventListeners();
+    },
+    
+    setupEventListeners() {
+        // Create consultation button
+        document.getElementById('createConsultationBtn')?.addEventListener('click', () => {
+            this.showCreateModal();
+        });
+        
+        // Refresh button
+        document.getElementById('refreshConsultations')?.addEventListener('click', () => {
+            this.loadConsultations();
+        });
+        
+        // Filters
+        ['consultationPhoneFilter', 'consultationStatusFilter', 'consultationDateFrom', 'consultationDateTo']
+            .forEach(id => {
+                document.getElementById(id)?.addEventListener('change', () => this.applyFilters());
+                document.getElementById(id)?.addEventListener('input', () => this.applyFilters());
+            });
+        
+        // Pagination
+        document.getElementById('consultationsPrevPage')?.addEventListener('click', () => {
+            if (this.page > 1) {
+                this.page--;
+                this.loadConsultations();
+            }
+        });
+        
+        document.getElementById('consultationsNextPage')?.addEventListener('click', () => {
+            const hasMore = (this.page * this.limit) < this.items.length;
+            if (hasMore) {
+                this.page++;
+                this.loadConsultations();
+            }
+        });
+    },
+    
+    async loadConsultations() {
+        try {
+            const phone = document.getElementById('consultationPhoneFilter')?.value || '';
+            const status = document.getElementById('consultationStatusFilter')?.value || '';
+            const dateFrom = document.getElementById('consultationDateFrom')?.value || '';
+            const dateTo = document.getElementById('consultationDateTo')?.value || '';
+            
+            const params = new URLSearchParams();
+            if (phone) params.append('status_filter', status);
+            if (dateFrom) params.append('from_date', dateFrom);
+            if (dateTo) params.append('to_date', dateTo);
+            params.append('limit', this.limit);
+            params.append('offset', (this.page - 1) * this.limit);
+            
+            const consultations = await api.get(`/api/v1/consultations/phone/${phone}?${params}`);
+            this.items = consultations;
+            this.renderConsultations();
+            this.updatePagination();
+        } catch (error) {
+            console.error('Failed to load consultations:', error);
+            toast.error('Failed to load consultations');
+        }
+    },
+    
+    applyFilters() {
+        this.page = 1;
+        this.loadConsultations();
+    },
+    
+    renderConsultations() {
+        const tbody = document.getElementById('consultationsTableBody');
+        
+        if (this.items.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="8" class="text-center">No consultations found</td></tr>';
+            return;
+        }
+        
+        tbody.innerHTML = this.items.map(consultation => `
+            <tr>
+                <td><code>${consultation.consultation_id.substring(0, 12)}...</code></td>
+                <td>${utils.formatPhoneNumber(consultation.phone_number)}</td>
+                <td>${consultation.topic.substring(0, 30)}${consultation.topic.length > 30 ? '...' : ''}</td>
+                <td>${utils.formatDate(consultation.consultation_date)}</td>
+                <td>${consultation.start_time}</td>
+                <td>${consultation.duration_minutes} min</td>
+                <td><span class="status-badge ${this.getStatusClass(consultation.status)}">${consultation.status}</span></td>
+                <td>
+                    <button class="btn btn-sm btn-secondary" onclick="consultations.viewDetails('${consultation.consultation_id}')">
+                        <i class="fas fa-eye"></i>
+                    </button>
+                    ${consultation.status === 'scheduled' ? `
+                        <button class="btn btn-sm btn-warning" onclick="consultations.cancelConsultation('${consultation.consultation_id}')">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    ` : ''}
+                </td>
+            </tr>
+        `).join('');
+    },
+    
+    getStatusClass(status) {
+        const statusMap = {
+            'scheduled': 'warning',
+            'completed': 'healthy',
+            'cancelled': 'unhealthy',
+            'rescheduled': 'warning',
+            'no_show': 'unhealthy'
+        };
+        return statusMap[status] || '';
+    },
+    
+    updatePagination() {
+        const hasMore = (this.page * this.limit) < this.items.length;
+        document.getElementById('consultationsPrevPage').disabled = this.page === 1;
+        document.getElementById('consultationsNextPage').disabled = !hasMore;
+        document.getElementById('consultationsCurrentPage').textContent = this.page;
+    },
+    
+    showCreateModal() {
+        toast.info('Create consultation modal - to be implemented');
+    },
+    
+    async viewDetails(consultationId) {
+        try {
+            const consultation = await api.get(`/api/v1/consultations/${consultationId}`);
+            console.log('Consultation details:', consultation);
+            toast.info('Consultation details - to be implemented');
+        } catch (error) {
+            console.error('Failed to load consultation details:', error);
+            toast.error('Failed to load consultation details');
+        }
+    },
+    
+    async cancelConsultation(consultationId) {
+        if (!confirm('Are you sure you want to cancel this consultation?')) {
+            return;
+        }
+        
+        try {
+            await api.delete(`/api/v1/consultations/${consultationId}`);
+            toast.success('Consultation cancelled successfully');
+            this.loadConsultations();
+        } catch (error) {
+            console.error('Failed to cancel consultation:', error);
+            toast.error('Failed to cancel consultation');
+        }
+    },
+};
+
 // Export for global access
 window.calls = calls;
 window.dnc = dnc;
 window.knowledge = knowledge;
+window.consultations = consultations;

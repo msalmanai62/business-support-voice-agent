@@ -28,7 +28,7 @@ async def rag_query_tool(
     call_session_id: Optional[str] = None,
     k: int = 3,
     source_tag: Optional[str] = None,
-    min_score: float = 0.7
+    min_score: float = 0.4
 ) -> str:
     """
     Query the knowledge base for information.
@@ -55,7 +55,7 @@ async def rag_query_tool(
         results = await query_knowledge_base(
             query=query,
             k=k,
-            source_tag=source_tag,
+            source_tag=None,
             min_score=min_score
         )
         
@@ -85,7 +85,6 @@ async def rag_query_tool(
     except Exception as e:
         logger.error(f"[RAG Tool] Error querying knowledge base: {e}")
         return "I encountered an issue searching for that information. Let me get a representative to assist you."
-
 
 def format_rag_results(results: List[Dict[str, Any]], query: str) -> str:
     """Format RAG results for the LLM"""
