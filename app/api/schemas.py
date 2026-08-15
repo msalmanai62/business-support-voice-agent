@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Optional, List, Dict, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 
 # ==================== Enums ====================
@@ -76,9 +76,6 @@ class ContactInfo(BaseModel):
     """Contact information for a call. Phone number is optional for web sessions."""
     phone_e164: Optional[str] = Field(None, description="Phone number in E.164 format (e.g., +15551234567). Required for phone calls, optional for web sessions.")
     name: Optional[str] = Field(None, description="Contact name")
-    call_window_start: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$", description="Call window start time (HH:MM)")
-    call_window_end: Optional[str] = Field(None, pattern=r"^\d{2}:\d{2}$", description="Call window end time (HH:MM)")
-    timezone: str = Field("UTC", description="Timezone for call window")
 
 
 class OutboundCallRequest(BaseModel):
@@ -101,10 +98,7 @@ class OutboundCallRequest(BaseModel):
             "example": {
                 "contact": {
                     "phone_e164": "+15551234567",
-                    "name": "John Doe",
-                    "call_window_start": "09:00",
-                    "call_window_end": "17:00",
-                    "timezone": "America/New_York"
+                    "name": "John Doe"
                 },
                 "context": {
                     "org_name": "Business Support",
@@ -131,7 +125,7 @@ class CallSessionResponse(BaseModel):
     
     id: UUID
     voice_trigger_id: str
-    direction: CallDirection
+    direction: Optional[CallDirection] = None  # Nullable for web calls
     channel: CallChannel = CallChannel.PHONE
     status: CallStatus
     phone_e164: Optional[str] = None
@@ -153,6 +147,13 @@ class CallSessionResponse(BaseModel):
     last_attempt_at: datetime
     connected_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
+
+    @model_validator(mode="after")
+    def nullify_web_fields(self) -> "CallSessionResponse":
+        if self.channel == CallChannel.WEB or self.channel == "web":
+            self.phone_e164 = None
+            self.direction = None
+        return self
 
 
 class CallListResponse(PaginatedResponse):
@@ -230,6 +231,9 @@ class DNCListEntryResponse(BaseModel):
 class DNCListFilter(PaginationParams):
     """Filter parameters for DNC list."""
     phone_filter: Optional[str] = Field(None, description="Filter by phone number (partial match)")
+    source_filter: Optional[str] = Field(None, description="Filter by source of DNC entry")
+    date_from: Optional[datetime] = Field(None, description="Filter from date")
+    date_to: Optional[datetime] = Field(None, description="Filter to date")
 
 
 class DNCListResponse(PaginatedResponse):
@@ -292,15 +296,15 @@ class AddDocumentResponse(BaseModel):
 class QueryKnowledgeBaseRequest(BaseModel):
     """Request to query the knowledge base."""
     query: str = Field(..., min_length=1, description="Search query string")
-    k: int = Field(5, ge=1, le=20, description="Number of results to return")
+    k: Optional[int] = Field(None, ge=1, le=20, description="Number of results to return (defaults to RAG_TOP_K)")
     source_tag: Optional[str] = Field(None, description="Filter by source tag")
-    min_score: float = Field(0.7, ge=0.0, le=1.0, description="Minimum relevance score")
+    min_score: Optional[float] = Field(None, ge=0.0, le=1.0, description="Minimum relevance score (defaults to RAG_MIN_SCORE)")
     
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
                 "query": "What are your business hours?",
-                "k": 5,
+                "k": 3,
                 "source_tag": "support_docs",
                 "min_score": 0.7
             }
@@ -378,11 +382,20 @@ class KillSwitchStatus(BaseModel):
 
 class ConsultationStatus(str, Enum):
     """Status of a consultation."""
-    SCHEDULED = "scheduled"
-    CANCELLED = "cancelled"
-    COMPLETED = "completed"
-    RESCHEDULED = "rescheduled"
-    NO_SHOW = "no_show"
+    SCHEDULED = "SCHEDULED"
+    CANCELLED = "CANCELLED"
+    COMPLETED = "COMPLETED"
+    RESCHEDULED = "RESCHEDULED"
+    NO_SHOW = "NO_SHOW"
+
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            value_upper = value.upper()
+            for member in cls:
+                if member.value == value_upper:
+                    return member
+        return None
 
 
 class ConsultationDuration(str, Enum):
@@ -442,6 +455,29 @@ class UpdateConsultationRequest(BaseModel):
         if v is not None and v not in [15, 30, 60]:
             raise ValueError("Duration must be 15, 30, or 60 minutes")
         return v
+
+
+class UpdateConsultationTimeRequest(BaseModel):
+    """Request to update a consultation's scheduled time and date with availability check."""
+    consultation_date: date = Field(..., description="New date of the consultation")
+    start_time: time = Field(..., description="New start time")
+    duration_minutes: int = Field(..., ge=15, le=60, description="Duration in minutes (15, 30, or 60)")
+    timezone: Optional[str] = Field("UTC", description="Timezone (e.g. America/New_York)")
+
+    @field_validator('duration_minutes')
+    @classmethod
+    def validate_duration(cls, v: int) -> int:
+        if v not in [15, 30, 60]:
+            raise ValueError("Duration must be 15, 30, or 60 minutes")
+        return v
+
+
+class UpdateConsultationDataRequest(BaseModel):
+    """Request to update non-temporal consultation details (no availability check required)."""
+    phone_number: Optional[str] = Field(None, description="Phone number in E.164 format")
+    topic: Optional[str] = Field(None, min_length=1, max_length=500, description="Consultation topic/reason")
+    notes: Optional[str] = Field(None, description="Notes")
+    status: Optional[ConsultationStatus] = Field(None, description="Consultation status")
 
 
 class ConsultationResponse(BaseModel):

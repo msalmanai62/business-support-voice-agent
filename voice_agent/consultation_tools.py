@@ -7,10 +7,10 @@ import logging
 from datetime import datetime, time, date, timedelta
 from typing import Optional, List, Dict, Any
 
-from voice_agent.database import get_async_db_session
-from voice_agent.consultation_db import ConsultationRepo
-from voice_agent.models import ConsultationStatus
-from voice_agent.phone_utils import format_phone_number
+from database import get_async_db_session
+from consultation_db import ConsultationRepo
+from models import ConsultationStatus
+from phone_utils import format_phone_number
 
 logger = logging.getLogger(__name__)
 

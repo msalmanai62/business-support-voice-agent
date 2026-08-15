@@ -1,23 +1,17 @@
 # Business Support Voice Agent Requirements
 
-# FastAPI API Framework
-fastapi
-uvicorn[standard]
-python-multipart
-
 # Core LiveKit dependencies
-livekit-agents~=1.4
+livekit-agents~=1.6.10
 livekit-api
 livekit-plugins-deepgram
 livekit-plugins-openai
 livekit-plugins-cartesia
 livekit-plugins-silero
-livekit-plugins-turn_detector
+livekit-plugins-turn-detector>=1.6.10
 
 # Database dependencies
 psycopg2-binary
 asyncpg
-alembic
 sqlalchemy
 
 # Redis for kill switch and caching
@@ -25,7 +19,6 @@ redis
 
 # RAG / Vector Store dependencies
 langchain-core>=0.3.0,<0.4.0
-langchain>=0.3.0,<0.4.0
 langchain-google-genai>=2.0.0,<3.0.0
 langchain-text-splitters>=0.3.0,<0.4.0
 langchain-community>=0.3.0,<0.4.0
@@ -38,6 +31,6 @@ pypdf
 # Utility dependencies
 python-dotenv
 pydantic
-requests
+pydantic-settings
 pytz
-python-dateutil
+

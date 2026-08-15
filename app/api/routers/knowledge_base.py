@@ -25,7 +25,7 @@ from app.api.dependencies import get_async_db_session
 from voice_agent.db_operations import KnowledgeDocumentRepo, AuditLogRepo
 from voice_agent.models import KnowledgeDocument as KnowledgeDocumentModel
 from voice_agent.rag import ingest_documents, query_knowledge_base, delete_document_from_kb
-from app.config.settings import get_settings
+from voice_agent.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -265,12 +265,18 @@ async def query_documents(
     minimum score threshold are returned.
     """
     try:
+        settings = get_settings()
+        
+        # Use settings defaults if not provided in request
+        k = request.k if request.k is not None else settings.RAG_TOP_K
+        min_score = request.min_score if request.min_score is not None else settings.RAG_MIN_SCORE
+        
         # Query the knowledge base
         results = await query_knowledge_base(
             query=request.query,
-            k=request.k,
+            k=k,
             source_tag=request.source_tag,
-            min_score=request.min_score
+            min_score=min_score
         )
         
         # Format results

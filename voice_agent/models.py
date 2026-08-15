@@ -69,7 +69,7 @@ class CallSession(Base):
     voice_trigger_id = Column(String(255), unique=True, nullable=False, index=True)
 
     # Call metadata
-    direction = Column(SQLEnum(CallDirection, values_callable=lambda e: [m.value for m in e]), nullable=False)
+    direction = Column(SQLEnum(CallDirection, values_callable=lambda e: [m.value for m in e]), nullable=True)  # Nullable for web calls
     channel = Column(
         SQLEnum(CallChannel, values_callable=lambda e: [m.value for m in e]),
         nullable=False,
@@ -343,11 +343,20 @@ class AuditInfo(BaseModel):
 
 class ConsultationStatus(PyEnum):
     """Status of a consultation appointment."""
-    SCHEDULED = "scheduled"
-    CANCELLED = "cancelled"
-    COMPLETED = "completed"
-    RESCHEDULED = "rescheduled"
-    NO_SHOW = "no_show"
+    SCHEDULED = "SCHEDULED"
+    CANCELLED = "CANCELLED"
+    COMPLETED = "COMPLETED"
+    RESCHEDULED = "RESCHEDULED"
+    NO_SHOW = "NO_SHOW"
+
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            value_upper = value.upper()
+            for member in cls:
+                if member.value == value_upper:
+                    return member
+        return None
 
 
 class ConsultationDuration(PyEnum):

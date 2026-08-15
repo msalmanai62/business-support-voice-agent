@@ -8,16 +8,29 @@ runtime from the LiveKit room's participant kind rather than trusted from
 dispatch metadata, since metadata can be missing or wrong.
 """
 
+# ============================================================
+# Monkeypatch aiohttp.ClientSession to remove 'proxy' parameter
+# from __init__ because livekit-agents passes it but standard
+# aiohttp does not accept it in the constructor.
+# ============================================================
+import aiohttp
+_original_client_session_init = aiohttp.ClientSession.__init__
+
+def _patched_client_session_init(self, *args, **kwargs):
+    kwargs.pop("proxy", None)
+    return _original_client_session_init(self, *args, **kwargs)
+
+aiohttp.ClientSession.__init__ = _patched_client_session_init
+# ============================================================
+
 import asyncio
 import hashlib
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
-from dotenv import load_dotenv
 from livekit import api, agents, rtc
 from livekit.agents import (
     AgentSession,
@@ -29,54 +42,59 @@ from livekit.agents import (
 )
 from livekit.plugins import silero
 from livekit.agents.beta.tools import EndCallTool
-from livekit.plugins.turn_detector.english import EnglishModel
+from livekit.agents.inference import TurnDetector
 
-from voice_agent.models import (
+from models import (
     VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, CallChannel, ContactInfo,
 )
-from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
-from voice_agent.database import get_async_db_session
-from voice_agent.redis_client import check_kill_switch
-from voice_agent.transfer import detect_call_channel, transfer_to_human, find_sip_participant
-from voice_agent.phone_utils import format_phone_number, is_web_call
-from voice_agent import consultation_tools
+from db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
+from database import get_async_db_session
+from redis_client import check_kill_switch
+from transfer import detect_call_channel, transfer_to_human, find_sip_participant
+from phone_utils import format_phone_number, is_web_call
+import consultation_tools
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
-
-load_dotenv(override=True)
 
 # ============================================================
 # Agent configuration
 # ============================================================
+settings = get_settings()
+
 AGENT_VERSION = "business-support-agent-3.0.0"
-LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
-LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
-LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
-TRANSFER_NUMBER = os.environ.get("TRANSFER_PHONE_NUMBER", "+923342018005")
+LIVEKIT_URL = settings.LIVEKIT_URL
+LIVEKIT_API_KEY = settings.LIVEKIT_API_KEY
+LIVEKIT_API_SECRET = settings.LIVEKIT_API_SECRET
+TRANSFER_NUMBER = settings.TRANSFER_PHONE_NUMBER
 
 # How long to wait for an outbound call to be answered before giving up and
 # marking it NO_ANSWER. `wait_until_answered=True` on the SIP participant
 # create call blocks on the LiveKit SIP service's own semantics, but we still
 # want a client-side safety net in case the far end / provider never resolves.
-OUTBOUND_RING_TIMEOUT_SECONDS = int(os.environ.get("OUTBOUND_RING_TIMEOUT_SECONDS", "30"))
+OUTBOUND_RING_TIMEOUT_SECONDS = settings.OUTBOUND_RING_TIMEOUT_SECONDS
 
 # Fabricating a fake test call (test phone number, test metadata) is useful
 # in local/dev consoles but dangerous in production -- it must be explicitly
 # opted into rather than silently triggered whenever metadata parsing fails.
-DEV_FALLBACK_ENABLED = os.environ.get("VOICE_AGENT_DEV_MODE", "true").lower() == "true"
+DEV_FALLBACK_ENABLED = settings.VOICE_AGENT_DEV_MODE
 
 
-SYSTEM_INSTRUCTIONS = """
-You are a professional Business Support Assistant. Your goal is to help customers with their inquiries efficiently and professionally.
+SYSTEM_INSTRUCTIONS = f"""
+You are a professional Business Support Assistant for {settings.ORG_NAME}. Your goal is to help customers with their inquiries efficiently and professionally.
+
+ABOUT THE COMPANY:
+{settings.ORG_NAME} specializes in {settings.ORG_DESCRIPTION}. We help businesses with cloud infrastructure, DevOps automation, and modern software development practices.
 
 CORE CAPABILITIES:
 1. Answer questions using the knowledge base (use the rag_query tool)
 2. Transfer calls to a human representative when needed and possible (use the transfer_call tool)
 3. Add a caller to the Do Not Call list when requested (use the add_to_dnc tool)
-4. End the call appropriately (use the end_call tool)
+4. Schedule consultations when appropriate (use schedule_consultation, check_availability, find_available_slots tools)
+5. End the call appropriately (use the end_call tool)
 
 CONVERSATION GUIDELINES:
-- Always greet the customer warmly and introduce yourself
+- Always greet the customer warmly and introduce yourself and the company
 - Listen carefully to understand the customer's needs
 - If you don't know something, use the knowledge base tool to find answers
 - Be concise but thorough in your responses
@@ -85,6 +103,7 @@ CONVERSATION GUIDELINES:
   you should relay whatever it returns to the customer
 - For complex issues or when the customer is frustrated, offer to transfer
 - Never make up information -- always check the knowledge base or transfer
+- When customers ask about our services, mention that we specialize in DevOps and Cloud Solutions. In case of more details, search KB.
 
 IMPORTANT -- PHONE VS. WEB:
 - Live transfer to a human is only possible on phone calls. If you're in a web/chat
@@ -98,6 +117,13 @@ WHEN TO TRANSFER TO HUMAN:
 - Billing disputes or account-specific problems
 - Customer is frustrated or requests escalation
 - Issues not covered in the knowledge base after checking
+
+CONSULTATION SCHEDULING:
+- Offer to schedule consultations for detailed discussions about DevOps/cloud solutions
+- Collect customer information (phone number, preferred topic, date/time)
+- Check availability before booking
+- Provide consultation ID after successful booking
+- Duration options: 15 minutes, 30 minutes, 1 hour
 
 HOW TO END THE CALL (CRITICAL):
 - For transfers: Use transfer_call tool -- it handles the full transfer flow.
@@ -160,7 +186,10 @@ CUSTOMER INFORMATION:
 - Name: {self.voice_trigger.contact.name or 'Unknown'}
 
 ORGANIZATION CONTEXT:
-{json.dumps(context, indent=2)}
+- Company: {settings.ORG_NAME}
+- Specialization: {settings.ORG_DESCRIPTION}
+- Callback Number: {settings.CALLBACK_NUMBER or 'Not configured'}
+- Additional Context: {json.dumps(context, indent=2)}
 
 AVAILABLE TOOLS:
 1. rag_query    - Query the knowledge base to answer customer questions
@@ -281,7 +310,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             instructions="Say exactly one short sentence: 'Let me look that up for you.' — then stop speaking."
         )
 
-        from voice_agent.rag_query import rag_query_tool
+        from rag_query import rag_query_tool
         result = await rag_query_tool(
             query=query,
             call_session_id=str(self.call_session_id),
@@ -627,7 +656,7 @@ async def get_or_create_call_session(
                 channel=channel,
                 phone_e164=voice_trigger.contact.phone_e164,
                 contact_name=voice_trigger.contact.name if voice_trigger.contact else None,
-                sip_trunk_id=voice_trigger.sip_trunk_id,
+                sip_trunk_id=settings.SIP_TRUNK_ID,
                 context=voice_trigger.context,
                 room_name=room_name,
             )
@@ -681,7 +710,7 @@ async def _persist_dnc_blocked_call(voice_trigger: VoiceTrigger, direction: Call
                 channel=CallChannel.PHONE,
                 phone_e164=voice_trigger.contact.phone_e164,
                 contact_name=voice_trigger.contact.name if voice_trigger.contact else None,
-                sip_trunk_id=voice_trigger.sip_trunk_id,
+                sip_trunk_id=settings.SIP_TRUNK_ID,
                 context=voice_trigger.context,
                 room_name=room_name,
             )
@@ -888,14 +917,14 @@ async def business_support_agent(ctx: agents.JobContext):
     # ------------------------------------------------------------------
     session = AgentSession(
         stt=inference.STT(model="deepgram/nova-3", language="multi"),
-        llm=inference.LLM(model="openai/gpt-5.2-chat-latest"),
+        llm=inference.LLM(model="openai/gpt-4o"),
         tts=inference.TTS(
             model="cartesia/sonic-3",
             voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",
         ),
         vad=silero.VAD.load(),
         turn_handling=TurnHandlingOptions(
-            turn_detection=EnglishModel(),
+            turn_detection=TurnDetector(),
         ),
     )
 

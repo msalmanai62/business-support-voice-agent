@@ -9,8 +9,8 @@ from fastapi import Depends, HTTPException, status, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from voice_agent.database import get_async_db, SessionLocal
-from app.config.settings import get_settings
+from voice_agent.database import get_async_db
+from voice_agent.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -28,28 +28,6 @@ async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
     """
     async for session in get_async_db():
         yield session
-
-
-def get_sync_db() -> Generator[Session, None, None]:
-    """
-    Get sync database session as FastAPI dependency.
-    For backwards compatibility with non-async endpoints.
-    
-    Usage:
-        @app.get("/items")
-        def get_items(db: Session = Depends(get_sync_db)):
-            ...
-    """
-    db = SessionLocal()
-    try:
-        yield db
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-
 
 # Authentication dependencies (placeholder for future implementation)
 async def verify_api_key(x_api_key: Optional[str] = Header(None)) -> str:

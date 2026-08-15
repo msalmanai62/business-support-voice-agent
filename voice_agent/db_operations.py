@@ -12,7 +12,7 @@ from uuid import UUID
 from sqlalchemy import desc, or_, select, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from voice_agent.models import (
+from models import (
     CallSession, AuditLog, DNCList, KnowledgeDocument,
     KnowledgeChunk, RAGQuery, SystemConfig,
     CallStatus, CallDirection, CallChannel

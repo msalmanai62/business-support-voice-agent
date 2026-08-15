@@ -9,7 +9,7 @@ from sqlalchemy import select, and_, or_, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 import pytz
 
-from voice_agent.models import (
+from models import (
     Consultation, BusinessHours, Holiday,
     ConsultationStatus, ConsultationDuration
 )

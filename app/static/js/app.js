@@ -61,6 +61,17 @@ const utils = {
         return phone;
     },
     
+    formatDate: (dateString) => {
+        if (!dateString) return '-';
+        // Add local start of day to avoid timezone offset shifts in JS Date parsing
+        const date = new Date(dateString + 'T00:00:00');
+        return date.toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric'
+        });
+    },
+    
     formatDateTime: (dateString) => {
         if (!dateString) return '-';
         const date = new Date(dateString);
@@ -165,6 +176,28 @@ const api = {
             console.error('API Error:', error);
             throw error;
         }
+    },
+
+    async get(endpoint) {
+        return this.request(endpoint, { method: 'GET' });
+    },
+    
+    async post(endpoint, data = {}) {
+        return this.request(endpoint, {
+            method: 'POST',
+            body: JSON.stringify(data)
+        });
+    },
+    
+    async put(endpoint, data = {}) {
+        return this.request(endpoint, {
+            method: 'PUT',
+            body: JSON.stringify(data)
+        });
+    },
+    
+    async delete(endpoint) {
+        return this.request(endpoint, { method: 'DELETE' });
     },
     
     // Health & System
@@ -364,6 +397,9 @@ const navigation = {
                 break;
             case 'system':
                 system.load();
+                break;
+            case 'consultations':
+                consultations.loadConsultations();
                 break;
         }
     }
@@ -1624,6 +1660,11 @@ const consultations = {
             this.loadConsultations();
         });
         
+        // Add Holiday button
+        document.getElementById('addHolidayBtn')?.addEventListener('click', () => {
+            this.showHolidayModal();
+        });
+        
         // Filters
         ['consultationPhoneFilter', 'consultationStatusFilter', 'consultationDateFrom', 'consultationDateTo']
             .forEach(id => {
@@ -1635,7 +1676,8 @@ const consultations = {
         document.getElementById('consultationsPrevPage')?.addEventListener('click', () => {
             if (this.page > 1) {
                 this.page--;
-                this.loadConsultations();
+                this.renderConsultations();
+                this.updatePagination();
             }
         });
         
@@ -1643,7 +1685,8 @@ const consultations = {
             const hasMore = (this.page * this.limit) < this.items.length;
             if (hasMore) {
                 this.page++;
-                this.loadConsultations();
+                this.renderConsultations();
+                this.updatePagination();
             }
         });
     },
@@ -1656,16 +1699,28 @@ const consultations = {
             const dateTo = document.getElementById('consultationDateTo')?.value || '';
             
             const params = new URLSearchParams();
-            if (phone) params.append('status_filter', status);
+            if (phone) params.append('phone_number', phone);
+            if (status) params.append('status_filter', status);
             if (dateFrom) params.append('from_date', dateFrom);
             if (dateTo) params.append('to_date', dateTo);
-            params.append('limit', this.limit);
-            params.append('offset', (this.page - 1) * this.limit);
             
-            const consultations = await api.get(`/api/v1/consultations/phone/${phone}?${params}`);
-            this.items = consultations;
+            // If they are applying filters, we want to set upcoming_only=false so they can search past/cancelled/all consultations!
+            if (phone || status || dateFrom || dateTo) {
+                params.append('upcoming_only', 'false');
+            } else {
+                params.append('upcoming_only', 'true');
+            }
+            
+            params.append('limit', 100); // Fetch a good amount for client side pagination
+            
+            const list = await api.get(`/api/v1/consultations?${params}`);
+            this.items = list || [];
             this.renderConsultations();
             this.updatePagination();
+            
+            // Load business hours and holidays too
+            this.loadBusinessHours();
+            this.loadHolidays();
         } catch (error) {
             console.error('Failed to load consultations:', error);
             toast.error('Failed to load consultations');
@@ -1679,13 +1734,18 @@ const consultations = {
     
     renderConsultations() {
         const tbody = document.getElementById('consultationsTableBody');
+        if (!tbody) return;
         
         if (this.items.length === 0) {
             tbody.innerHTML = '<tr><td colspan="8" class="text-center">No consultations found</td></tr>';
             return;
         }
         
-        tbody.innerHTML = this.items.map(consultation => `
+        const start = (this.page - 1) * this.limit;
+        const end = start + this.limit;
+        const paginatedItems = this.items.slice(start, end);
+        
+        tbody.innerHTML = paginatedItems.map(consultation => `
             <tr>
                 <td><code>${consultation.consultation_id.substring(0, 12)}...</code></td>
                 <td>${utils.formatPhoneNumber(consultation.phone_number)}</td>
@@ -1693,22 +1753,21 @@ const consultations = {
                 <td>${utils.formatDate(consultation.consultation_date)}</td>
                 <td>${consultation.start_time}</td>
                 <td>${consultation.duration_minutes} min</td>
-                <td><span class="status-badge ${this.getStatusClass(consultation.status)}">${consultation.status}</span></td>
+                <td><span class="status-badge ${this.getStatusClass(consultation.status)}">${consultation.status.toLowerCase()}</span></td>
                 <td>
-                    <button class="btn btn-sm btn-secondary" onclick="consultations.viewDetails('${consultation.consultation_id}')">
-                        <i class="fas fa-eye"></i>
+                    <button class="btn btn-sm btn-secondary" title="Edit details" onclick="consultations.showEditModal('${consultation.consultation_id}')">
+                        <i class="fas fa-edit"></i>
                     </button>
-                    ${consultation.status === 'scheduled' ? `
-                        <button class="btn btn-sm btn-warning" onclick="consultations.cancelConsultation('${consultation.consultation_id}')">
-                            <i class="fas fa-times"></i>
-                        </button>
-                    ` : ''}
+                    <button class="btn btn-sm btn-danger" title="Cancel/Delete" onclick="consultations.cancelConsultation('${consultation.consultation_id}')">
+                        <i class="fas fa-trash"></i>
+                    </button>
                 </td>
             </tr>
         `).join('');
     },
     
     getStatusClass(status) {
+        if (!status) return '';
         const statusMap = {
             'scheduled': 'warning',
             'completed': 'healthy',
@@ -1716,45 +1775,270 @@ const consultations = {
             'rescheduled': 'warning',
             'no_show': 'unhealthy'
         };
-        return statusMap[status] || '';
+        return statusMap[status.toLowerCase()] || '';
     },
     
     updatePagination() {
         const hasMore = (this.page * this.limit) < this.items.length;
-        document.getElementById('consultationsPrevPage').disabled = this.page === 1;
-        document.getElementById('consultationsNextPage').disabled = !hasMore;
-        document.getElementById('consultationsCurrentPage').textContent = this.page;
+        const prevBtn = document.getElementById('consultationsPrevPage');
+        const nextBtn = document.getElementById('consultationsNextPage');
+        const currentSpan = document.getElementById('consultationsCurrentPage');
+        
+        if (prevBtn) prevBtn.disabled = this.page === 1;
+        if (nextBtn) nextBtn.disabled = !hasMore;
+        if (currentSpan) currentSpan.textContent = this.page;
     },
     
     showCreateModal() {
-        toast.info('Create consultation modal - to be implemented');
+        document.getElementById('consultationModalTitle').textContent = 'Create Consultation';
+        document.getElementById('consultationIdField').value = '';
+        document.getElementById('consultationForm').reset();
+        document.getElementById('consFormStatusGroup').style.display = 'none';
+        document.getElementById('consultationModal').classList.add('active');
     },
     
-    async viewDetails(consultationId) {
+    async showEditModal(consultationId) {
         try {
             const consultation = await api.get(`/api/v1/consultations/${consultationId}`);
-            console.log('Consultation details:', consultation);
-            toast.info('Consultation details - to be implemented');
+            if (!consultation) return;
+            
+            this.activeItem = consultation; // Store the original item for change-detection
+            
+            document.getElementById('consultationModalTitle').textContent = 'Edit Consultation';
+            document.getElementById('consultationIdField').value = consultation.consultation_id;
+            document.getElementById('consFormPhone').value = consultation.phone_number;
+            document.getElementById('consFormTopic').value = consultation.topic;
+            document.getElementById('consFormDate').value = consultation.consultation_date;
+            document.getElementById('consFormTime').value = consultation.start_time;
+            document.getElementById('consFormDuration').value = consultation.duration_minutes;
+            document.getElementById('consFormNotes').value = consultation.notes || '';
+            document.getElementById('consFormStatus').value = consultation.status.toLowerCase();
+            
+            document.getElementById('consFormStatusGroup').style.display = 'block';
+            document.getElementById('consultationModal').classList.add('active');
         } catch (error) {
-            console.error('Failed to load consultation details:', error);
+            console.error('Failed to load consultation:', error);
             toast.error('Failed to load consultation details');
         }
     },
     
-    async cancelConsultation(consultationId) {
-        if (!confirm('Are you sure you want to cancel this consultation?')) {
+    hideModal() {
+        document.getElementById('consultationModal').classList.remove('active');
+        this.activeItem = null;
+    },
+    
+    async saveConsultation() {
+        const id = document.getElementById('consultationIdField').value;
+        const phone_number = document.getElementById('consFormPhone').value;
+        const topic = document.getElementById('consFormTopic').value;
+        const consultation_date = document.getElementById('consFormDate').value;
+        const start_time = document.getElementById('consFormTime').value;
+        const duration_minutes = parseInt(document.getElementById('consFormDuration').value);
+        const notes = document.getElementById('consFormNotes').value;
+        const status = document.getElementById('consFormStatus').value;
+        
+        if (!phone_number || !topic || !consultation_date || !start_time) {
+            toast.error('Please fill in all required fields');
             return;
         }
         
         try {
-            await api.delete(`/api/v1/consultations/${consultationId}`);
-            toast.success('Consultation cancelled successfully');
+            if (id) {
+                // Update mode with change-detection and separate API calls
+                const original = this.activeItem;
+                if (!original) return;
+                
+                const timeChanged = (
+                    consultation_date !== original.consultation_date ||
+                    start_time !== original.start_time ||
+                    duration_minutes !== original.duration_minutes
+                );
+                
+                const dataChanged = (
+                    phone_number !== original.phone_number ||
+                    topic !== original.topic ||
+                    notes !== (original.notes || '') ||
+                    status !== original.status.toLowerCase()
+                );
+                
+                if (!timeChanged && !dataChanged) {
+                    toast.info('No changes detected');
+                    this.hideModal();
+                    return;
+                }
+                
+                // Call /time if time changed
+                if (timeChanged) {
+                    await api.put(`/api/v1/consultations/${id}/time`, {
+                        consultation_date,
+                        start_time,
+                        duration_minutes,
+                        timezone: 'UTC'
+                    });
+                }
+                
+                // Call /data if other data changed
+                if (dataChanged) {
+                    await api.put(`/api/v1/consultations/${id}/data`, {
+                        phone_number,
+                        topic,
+                        notes,
+                        status
+                    });
+                }
+                
+                toast.success('Consultation updated successfully');
+            } else {
+                // Create mode
+                const payload = {
+                    phone_number,
+                    topic,
+                    consultation_date,
+                    start_time,
+                    duration_minutes,
+                    timezone: 'UTC',
+                    notes
+                };
+                await api.post('/api/v1/consultations', payload);
+                toast.success('Consultation scheduled successfully');
+            }
+            this.hideModal();
             this.loadConsultations();
         } catch (error) {
-            console.error('Failed to cancel consultation:', error);
-            toast.error('Failed to cancel consultation');
+            console.error('Failed to save consultation:', error);
+            toast.error(error.detail || 'Failed to save consultation details. Ensure slot is available.');
         }
     },
+    
+    async cancelConsultation(consultationId) {
+        const action = prompt('Type "cancel" to mark as Cancelled, or "delete" to permanently delete from database:');
+        if (!action) return;
+        
+        const lowercaseAction = action.toLowerCase().trim();
+        if (lowercaseAction !== 'cancel' && lowercaseAction !== 'delete') {
+            toast.error('Invalid selection. Action cancelled.');
+            return;
+        }
+        
+        try {
+            if (lowercaseAction === 'delete') {
+                await api.delete(`/api/v1/consultations/${consultationId}?hard_delete=true`);
+                toast.success('Consultation permanently deleted from database');
+            } else {
+                await api.delete(`/api/v1/consultations/${consultationId}`);
+                toast.success('Consultation soft-cancelled successfully');
+            }
+            this.loadConsultations();
+        } catch (error) {
+            console.error('Failed to cancel/delete consultation:', error);
+            toast.error('Failed to perform deletion');
+        }
+    },
+    
+    async loadBusinessHours() {
+        try {
+            const list = await api.get('/api/v1/consultations/business-hours');
+            const container = document.getElementById('businessHoursList');
+            if (!container) return;
+            
+            if (!list || list.length === 0) {
+                container.innerHTML = '<p class="text-center">No business hours configured</p>';
+                return;
+            }
+            
+            const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+            
+            // Sort by day of week
+            list.sort((a, b) => a.day_of_week - b.day_of_week);
+            
+            container.innerHTML = list.map(item => `
+                <div class="business-hours-item" style="display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border-color);">
+                    <strong style="color: var(--text-heading);">${days[item.day_of_week]}</strong>
+                    <span style="font-size: 14px; font-weight: 500;">
+                        ${item.is_available ? `${item.start_time.substring(0,5)} - ${item.end_time.substring(0,5)}` : '<span class="status-badge unhealthy" style="padding: 2px 6px;">Closed</span>'}
+                    </span>
+                </div>
+            `).join('');
+        } catch (error) {
+            console.error('Failed to load business hours:', error);
+        }
+    },
+    
+    async loadHolidays() {
+        try {
+            const list = await api.get('/api/v1/consultations/holidays');
+            const container = document.getElementById('holidaysList');
+            if (!container) return;
+            
+            if (!list || list.length === 0) {
+                container.innerHTML = '<p class="text-center">No holidays configured</p>';
+                return;
+            }
+            
+            container.innerHTML = list.map(item => `
+                <div class="holiday-item" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--border-color);">
+                    <div>
+                        <strong style="color: var(--text-heading); display: block;">${item.name}</strong>
+                        <span style="font-size: 12px; color: var(--text-muted);">${utils.formatDate(item.holiday_date)}</span>
+                    </div>
+                    <button class="btn btn-sm btn-icon" onclick="consultations.deleteHoliday('${item.id}')" title="Delete holiday" style="color: var(--text-danger); background: none; border: none; cursor: pointer;">
+                        <i class="fas fa-trash-alt"></i>
+                    </button>
+                </div>
+            `).join('');
+        } catch (error) {
+            console.error('Failed to load holidays:', error);
+        }
+    },
+    
+    showHolidayModal() {
+        document.getElementById('holidayForm').reset();
+        document.getElementById('addHolidayModal').classList.add('active');
+    },
+    
+    hideHolidayModal() {
+        document.getElementById('addHolidayModal').classList.remove('active');
+    },
+    
+    async saveHoliday() {
+        const name = document.getElementById('holidayName').value;
+        const holiday_date = document.getElementById('holidayDate').value;
+        const notes = document.getElementById('holidayNotes').value;
+        
+        if (!name || !holiday_date) {
+            toast.error('Holiday name and date are required');
+            return;
+        }
+        
+        try {
+            await api.post('/api/v1/consultations/holidays', {
+                name,
+                holiday_date,
+                notes
+            });
+            toast.success('Holiday added successfully');
+            this.hideHolidayModal();
+            this.loadHolidays();
+        } catch (error) {
+            console.error('Failed to add holiday:', error);
+            toast.error(error.detail || 'Failed to add holiday');
+        }
+    },
+    
+    async deleteHoliday(holidayId) {
+        if (!confirm('Are you sure you want to delete this holiday?')) {
+            return;
+        }
+        
+        try {
+            await api.delete(`/api/v1/consultations/holidays/${holidayId}`);
+            toast.success('Holiday deleted successfully');
+            this.loadHolidays();
+        } catch (error) {
+            console.error('Failed to delete holiday:', error);
+            toast.error('Failed to delete holiday');
+        }
+    }
 };
 
 // Export for global access

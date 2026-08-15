@@ -16,13 +16,13 @@ from typing import Optional, Dict, Any
 import pytz
 from dotenv import load_dotenv
 
-from voice_agent.models import (
+from models import (
     VoiceTrigger, ContactInfo,
     CallDirection, CallStatus, CallChannel
 )
-from voice_agent.db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
-from voice_agent.database import get_async_db_session
-from voice_agent.redis_client import check_kill_switch
+from db_operations import CallSessionRepo, DNCRepo, AuditLogRepo
+from database import get_async_db_session
+from redis_client import check_kill_switch
 
 # Setup logging
 logging.basicConfig(

@@ -12,6 +12,8 @@ transfer is a telephony-only capability. For web sessions, callers are told
 transfer isn't available in-session and the call is flagged for human
 follow-up (escalation) instead.
 """
+from dotenv import load_dotenv
+load_dotenv()
 
 import logging
 from dataclasses import dataclass
@@ -20,7 +22,7 @@ from typing import Optional
 from livekit import api, rtc
 from livekit.agents import JobContext, AgentSession
 
-from voice_agent.models import CallChannel
+from models import CallChannel
 
 logger = logging.getLogger(__name__)
 

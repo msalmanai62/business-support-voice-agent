@@ -825,6 +825,93 @@
                     </div>
                 </div>
 
+                <!-- Create/Update Consultation Modal -->
+                <div class="modal" id="consultationModal">
+                    <div class="modal-content">
+                        <div class="modal-header">
+                            <h3 id="consultationModalTitle">Create Consultation</h3>
+                            <button class="modal-close" onclick="consultations.hideModal()">&times;</button>
+                        </div>
+                        <div class="modal-body">
+                            <form id="consultationForm">
+                                <input type="hidden" id="consultationIdField">
+                                <div class="form-group">
+                                    <label for="consFormPhone">Phone Number <span class="required">*</span></label>
+                                    <input type="tel" class="form-input" id="consFormPhone" placeholder="+15551234567" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="consFormTopic">Topic <span class="required">*</span></label>
+                                    <input type="text" class="form-input" id="consFormTopic" placeholder="Topic" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="consFormDate">Date <span class="required">*</span></label>
+                                    <input type="date" class="form-input" id="consFormDate" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="consFormTime">Time <span class="required">*</span></label>
+                                    <input type="time" class="form-input" id="consFormTime" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="consFormDuration">Duration <span class="required">*</span></label>
+                                    <select class="form-select" id="consFormDuration" required>
+                                        <option value="15">15 Minutes</option>
+                                        <option value="30" selected>30 Minutes</option>
+                                        <option value="60">60 Minutes</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <label for="consFormNotes">Notes</label>
+                                    <textarea class="form-input" id="consFormNotes" rows="3" placeholder="Optional notes..."></textarea>
+                                </div>
+                                <div class="form-group" id="consFormStatusGroup" style="display: none;">
+                                    <label for="consFormStatus">Status</label>
+                                    <select class="form-select" id="consFormStatus">
+                                        <option value="scheduled">Scheduled</option>
+                                        <option value="cancelled">Cancelled</option>
+                                        <option value="completed">Completed</option>
+                                        <option value="rescheduled">Rescheduled</option>
+                                        <option value="no_show">No Show</option>
+                                    </select>
+                                </div>
+                            </form>
+                        </div>
+                        <div class="modal-footer">
+                            <button class="btn btn-secondary" onclick="consultations.hideModal()">Cancel</button>
+                            <button class="btn btn-primary" id="saveConsultationBtn" onclick="consultations.saveConsultation()">Save</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Add Holiday Modal -->
+                <div class="modal" id="addHolidayModal">
+                    <div class="modal-content">
+                        <div class="modal-header">
+                            <h3>Add Holiday</h3>
+                            <button class="modal-close" onclick="consultations.hideHolidayModal()">&times;</button>
+                        </div>
+                        <div class="modal-body">
+                            <form id="holidayForm">
+                                <div class="form-group">
+                                    <label for="holidayName">Holiday Name <span class="required">*</span></label>
+                                    <input type="text" class="form-input" id="holidayName" placeholder="e.g. New Year's Day" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="holidayDate">Date <span class="required">*</span></label>
+                                    <input type="date" class="form-input" id="holidayDate" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="holidayNotes">Notes</label>
+                                    <input type="text" class="form-input" id="holidayNotes" placeholder="Optional notes">
+                                </div>
+                            </form>
+                        </div>
+                        <div class="modal-footer">
+                            <button class="btn btn-secondary" onclick="consultations.hideHolidayModal()">Cancel</button>
+                            <button class="btn btn-primary" id="saveHolidayBtn" onclick="consultations.saveHoliday()">Add Holiday</button>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- System Page -->
                 <div class="page hidden" id="system-page">
                     <div class="system-grid">

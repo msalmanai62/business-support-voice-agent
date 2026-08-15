@@ -8,15 +8,16 @@ dependencies = [
     # FastAPI API Framework
     "fastapi",
     "uvicorn[standard]",
+    "gunicorn",
     "python-multipart",
     # Core LiveKit dependencies
-    "livekit-agents[google]~=1.4",
+    "livekit-agents[google]~=1.6.10",
     "livekit-api",
     "livekit-plugins-deepgram",
     "livekit-plugins-openai",
     "livekit-plugins-cartesia",
     "livekit-plugins-silero",
-    "livekit-plugins-turn-detector>=1.4.3",
+    "livekit-plugins-turn-detector>=1.6.10",
     "google-genai",
     "pytz",
     "idna",
@@ -40,7 +41,7 @@ dependencies = [
     "requests",
     "python-dateutil",
     "pinecone>=5.0,<6.0",
-    "livekit-plugins-ai-coustics~=0.2",
+    "livekit-plugins-ai-coustics~=0.3.0",
 ]
 
 [build-system]

@@ -1,50 +1,124 @@
 version: '3.8'
 
 services:
-  postgres:
-    image: postgres:15-alpine
-    container_name: voice-agent-postgres
-    restart: unless-stopped
+  # -------------------------------------------------------------
+  # PostgreSQL Database Service
+  # -------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    container_name: voice_agent_db
     environment:
-      POSTGRES_DB: voice_agent
       POSTGRES_USER: voice_agent
-      POSTGRES_PASSWORD: voice_agent
-      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_PASSWORD: voice_agent_secure_pass
+      POSTGRES_DB: voice_agent
     ports:
-      - "5433:5432"
+      # Exposes database to the host/internet so that the LiveKit Cloud agent can connect
+      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    restart: always
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U voice_agent -d voice_agent"]
       interval: 10s
       timeout: 5s
       retries: 5
-    networks:
-      - voice-agent-network
 
+  # -------------------------------------------------------------
+  # Redis Service (Emergency Kill-Switch and caching)
+  # -------------------------------------------------------------
   redis:
     image: redis:7-alpine
-    container_name: voice-agent-redis
-    restart: unless-stopped
+    container_name: voice_agent_redis
+    command: redis-server --requirepass voice_agent_redis_pass
     ports:
+      # Exposes Redis to the host/internet so that the LiveKit Cloud agent can check the kill switch
       - "6379:6379"
-    command: redis-server --appendonly yes
     volumes:
       - redis_data:/data
+    restart: always
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "voice_agent_redis_pass", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
-    networks:
-      - voice-agent-network
+
+  # -------------------------------------------------------------
+  # FastAPI App Service
+  # -------------------------------------------------------------
+  fastapi-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voice_agent_fastapi
+    restart: always
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Use internal docker container hostnames for app-to-db and app-to-redis communication
+      DATABASE_URL: postgresql+asyncpg://voice_agent:voice_agent_secure_pass@db:5432/voice_agent
+      REDIS_URL: redis://:voice_agent_redis_pass@redis:6379/0
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: voice_agent_redis_pass
+
+      # Company & Application Config
+      ORG_NAME: ${ORG_NAME}
+      ORG_DESCRIPTION: ${ORG_DESCRIPTION}
+      CALLBACK_NUMBER: ${CALLBACK_NUMBER}
+      APP_NAME: ${APP_NAME}
+      APP_VERSION: ${APP_VERSION}
+      ENVIRONMENT: ${ENVIRONMENT}
+      DEBUG: ${DEBUG}
+      LOG_LEVEL: ${LOG_LEVEL}
+
+      # LiveKit & Telephony Config
+      LIVEKIT_URL: ${LIVEKIT_URL}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      SIP_TRUNK_ID: ${SIP_TRUNK_ID}
+      OUTBOUND_TRUNK_ID: ${OUTBOUND_TRUNK_ID}
+
+      # AI Services Config
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      CARTESIA_API_KEY: ${CARTESIA_API_KEY}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+
+      # Pinecone (RAG) Config
+      PINECONE_API_KEY: ${PINECONE_API_KEY}
+      PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME}
+      PINECONE_CLOUD: ${PINECONE_CLOUD}
+      PINECONE_REGION: ${PINECONE_REGION}
+
+      # RAG Tuning Config
+      RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE}
+      RAG_CHUNK_OVERLAP: ${RAG_CHUNK_OVERLAP}
+      RAG_MIN_SCORE: ${RAG_MIN_SCORE}
+      RAG_TOP_K: ${RAG_TOP_K}
+
+      # Twilio / Telephony Outbound Config
+      TRANSFER_PHONE_NUMBER: ${TRANSFER_PHONE_NUMBER}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
+      TRUNK_SID: ${TRUNK_SID}
+      TWILIO_NUMBER: ${TWILIO_NUMBER}
+
+      # Agent Runtime Config
+      OUTBOUND_RING_TIMEOUT_SECONDS: ${OUTBOUND_RING_TIMEOUT_SECONDS}
+      VOICE_AGENT_DEV_MODE: ${VOICE_AGENT_DEV_MODE}
+
+      # Retry & Policy Config
+      DEFAULT_MAX_ATTEMPTS: ${DEFAULT_MAX_ATTEMPTS}
+      DEFAULT_RETRY_INTERVAL_MINUTES: ${DEFAULT_RETRY_INTERVAL_MINUTES}
+      DEFAULT_TIMEBOX_HOURS: ${DEFAULT_TIMEBOX_HOURS}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   postgres_data:
-    driver: local
   redis_data:
-    driver: local
-
-networks:
-  voice-agent-network:
-    driver: bridge

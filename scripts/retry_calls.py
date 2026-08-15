@@ -17,8 +17,8 @@ from sqlalchemy import select
 from voice_agent.database import get_async_db_session
 from voice_agent.db_operations import CallSessionRepo, AuditLogRepo
 from voice_agent.models import CallStatus, CallDirection, CallSession
-from voice_agent.utils.redis_client import check_kill_switch
-from scripts.outbound_call import initiate_outbound_call_async
+from voice_agent.redis_client import check_kill_switch
+from voice_agent.outbound_call import initiate_outbound_call_async
 
 logging.basicConfig(
     level=logging.INFO,
@@ -112,10 +112,6 @@ async def process_retry(session) -> dict:
         phone_number=session.phone_e164,
         contact_name=session.contact_name,
         context=context,
-        call_window_start=session.call_window_start,
-        call_window_end=session.call_window_end,
-        timezone=session.timezone,
-        skip_validation=False  # Respect call windows
     )
     
     # If successful, update original session
@@ -158,7 +154,7 @@ async def run_retry_cycle(max_retries: int = 10) -> dict:
         Summary dict
     """
     # Check kill switch
-    if check_kill_switch():
+    if await check_kill_switch():
         logger.warning("Kill switch is ON - retry cycle aborted")
         return {
             "processed": 0,

@@ -18,7 +18,7 @@ from app.api.schemas import (
 from app.api.dependencies import get_async_db_session
 from voice_agent.db_operations import SystemConfigRepo, AuditLogRepo
 from voice_agent.redis_client import check_kill_switch, toggle_kill_switch
-from app.config.settings import get_settings, Settings
+from voice_agent.settings import get_settings, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ async def get_kill_switch_status() -> KillSwitchStatus:
     This is useful for emergency situations or maintenance windows.
     """
     try:
-        is_enabled = check_kill_switch()
+        is_enabled = await check_kill_switch()
         
         return KillSwitchStatus(
             enabled=is_enabled,
@@ -116,7 +116,7 @@ async def control_kill_switch(
         new_state = action == "enable"
         
         try:
-            toggle_kill_switch(new_state)
+            await toggle_kill_switch(new_state)
         except Exception as e:
             logger.warning(f"Could not toggle kill switch in Redis: {e}")
             # Still continue, will check env var fallback
@@ -272,15 +272,15 @@ async def get_detailed_health() -> Dict[str, Any]:
         from voice_agent.redis_client import get_redis_client
         
         redis_client = get_redis_client()
-        if redis_client:
-            redis_client.ping()
+        if redis_client and redis_client.is_enabled:
             health_status["components"]["redis"] = {
                 "status": "healthy",
                 "type": "redis"
             }
         else:
             health_status["components"]["redis"] = {
-                "status": "not_configured"
+                "status": "unhealthy",
+                "error": "Redis client is disabled or not connected"
             }
     except Exception as e:
         health_status["components"]["redis"] = {
@@ -311,7 +311,7 @@ async def get_detailed_health() -> Dict[str, Any]:
     # Check LiveKit
     try:
         from livekit import api
-        from app.config.settings import get_settings
+        from voice_agent.settings import get_settings
         
         settings = get_settings()
         if settings.LIVEKIT_URL and settings.LIVEKIT_API_KEY:

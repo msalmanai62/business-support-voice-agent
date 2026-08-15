@@ -21,6 +21,7 @@ from app.api.schemas import (
 from app.api.dependencies import get_async_db_session
 from voice_agent.db_operations import DNCRepo
 from voice_agent.models import DNCList as DNCListModel
+from voice_agent.phone_utils import format_phone_number
 
 logger = logging.getLogger(__name__)
 
@@ -128,38 +129,47 @@ async def add_to_dnc(
     Add a phone number to the Do Not Call (DNC) list.
     
     This endpoint:
-    - Validates the phone number format
+    - Formats the phone number to E.164 standard
     - Checks if the number is already on the DNC list
     - Adds the entry if not present
     - Returns the created entry details
     """
     try:
+        # Format phone number to E.164
+        formatted_phone = format_phone_number(request.phone_number)
+        
         # Check if already exists
-        existing = await DNCRepo.check_dnc_list(session=db, phone_e164=request.phone_number)
+        existing = await DNCRepo.check_dnc_list(session=db, phone_e164=formatted_phone)
         if existing:
             return DNCOperationResponse(
                 success=False,
                 message="Phone number is already on the DNC list",
-                phone_number=request.phone_number
+                phone_number=formatted_phone
             )
         
         # Add to DNC list
         entry = await DNCRepo.add_to_dnc_list(
             session=db,
-            phone_e164=request.phone_number,
+            phone_e164=formatted_phone,
             reason=request.reason,
             source=request.source
         )
         
-        logger.info(f"Added {request.phone_number} to DNC list via API")
+        logger.info(f"Added {formatted_phone} to DNC list via API")
         
         return DNCOperationResponse(
             success=True,
             message="Successfully added to DNC list",
-            phone_number=request.phone_number,
+            phone_number=formatted_phone,
             entry=DNCListEntryResponse.model_validate(entry)
         )
         
+    except ValueError as e:
+        logger.error(f"Invalid phone number format: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid phone number format: {str(e)}"
+        )
     except Exception as e:
         logger.error(f"Error adding to DNC list: {e}", exc_info=True)
         raise HTTPException(
@@ -179,22 +189,31 @@ async def remove_from_dnc(
     Returns success even if the number was not on the list (idempotent).
     """
     try:
-        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=phone_number)
+        # Format phone number to E.164
+        formatted_phone = format_phone_number(phone_number)
+        
+        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=formatted_phone)
         
         if removed:
-            logger.info(f"Removed {phone_number} from DNC list via API")
+            logger.info(f"Removed {formatted_phone} from DNC list via API")
             return DNCOperationResponse(
                 success=True,
                 message="Successfully removed from DNC list",
-                phone_number=phone_number
+                phone_number=formatted_phone
             )
         else:
             return DNCOperationResponse(
                 success=False,
                 message="Phone number was not on the DNC list",
-                phone_number=phone_number
+                phone_number=formatted_phone
             )
         
+    except ValueError as e:
+        logger.error(f"Invalid phone number format: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid phone number format: {str(e)}"
+        )
     except Exception as e:
         logger.error(f"Error removing from DNC list: {e}", exc_info=True)
         raise HTTPException(
@@ -214,22 +233,31 @@ async def remove_from_dnc_body(
     Some systems prefer POST for all write operations.
     """
     try:
-        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=request.phone_number)
+        # Format phone number to E.164
+        formatted_phone = format_phone_number(request.phone_number)
+        
+        removed = await DNCRepo.remove_from_dnc_list(session=db, phone_e164=formatted_phone)
         
         if removed:
-            logger.info(f"Removed {request.phone_number} from DNC list via API")
+            logger.info(f"Removed {formatted_phone} from DNC list via API")
             return DNCOperationResponse(
                 success=True,
                 message="Successfully removed from DNC list",
-                phone_number=request.phone_number
+                phone_number=formatted_phone
             )
         else:
             return DNCOperationResponse(
                 success=False,
                 message="Phone number was not on the DNC list",
-                phone_number=request.phone_number
+                phone_number=formatted_phone
             )
         
+    except ValueError as e:
+        logger.error(f"Invalid phone number format: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid phone number format: {str(e)}"
+        )
     except Exception as e:
         logger.error(f"Error removing from DNC list: {e}", exc_info=True)
         raise HTTPException(

@@ -1,0 +1,163 @@
+# Production Docker Compose Configuration
+# This file is optimized for production deployment
+# Usage: docker compose -f docker-compose.prod.yml up -d
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: voice-agent-redis-prod
+    restart: always
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - voice-agent-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  fastapi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: voice-agent-fastapi:latest
+    container_name: voice-agent-fastapi-prod
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      # Database
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DATABASE_URL: ${DATABASE_URL}
+      
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_URL: redis://redis:6379/0
+      
+      # LiveKit
+      LIVEKIT_URL: ${LIVEKIT_URL}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      SIP_TRUNK_ID: ${SIP_TRUNK_ID}
+      OUTBOUND_TRUNK_ID: ${OUTBOUND_TRUNK_ID}
+      
+      # AI Services
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      CARTESIA_API_KEY: ${CARTESIA_API_KEY}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      
+      # Pinecone
+      PINECONE_API_KEY: ${PINECONE_API_KEY}
+      PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME}
+      
+      # Telephony
+      TRANSFER_PHONE_NUMBER: ${TRANSFER_PHONE_NUMBER}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
+      TRUNK_SID: ${TRUNK_SID}
+      TWILIO_NUMBER: ${TWILIO_NUMBER}
+      
+      # Application
+      ENVIRONMENT: production
+      LOG_LEVEL: INFO
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - voice-agent-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  voice-agent:
+    build:
+      context: .
+      dockerfile: voice_agent/Dockerfile
+    image: voice-agent-worker:latest
+    container_name: voice-agent-worker-prod
+    restart: always
+    environment:
+      # Database
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DATABASE_URL: ${DATABASE_URL}
+      
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_URL: redis://redis:6379/0
+      
+      # LiveKit
+      LIVEKIT_URL: ${LIVEKIT_URL}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      SIP_TRUNK_ID: ${SIP_TRUNK_ID}
+      OUTBOUND_TRUNK_ID: ${OUTBOUND_TRUNK_ID}
+      
+      # AI Services
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      CARTESIA_API_KEY: ${CARTESIA_API_KEY}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      
+      # Pinecone
+      PINECONE_API_KEY: ${PINECONE_API_KEY}
+      PINECONE_INDEX_NAME: ${PINECONE_INDEX_NAME}
+      
+      # Telephony
+      TRANSFER_PHONE_NUMBER: ${TRANSFER_PHONE_NUMBER}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN}
+      TRUNK_SID: ${TRUNK_SID}
+      TWILIO_NUMBER: ${TWILIO_NUMBER}
+      
+      # Application
+      ENVIRONMENT: production
+      LOG_LEVEL: INFO
+      OUTBOUND_RING_TIMEOUT_SECONDS: ${OUTBOUND_RING_TIMEOUT_SECONDS:-30}
+      VOICE_AGENT_DEV_MODE: ${VOICE_AGENT_DEV_MODE:-false}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - voice-agent-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  redis_data:
+    driver: local
+
+networks:
+  voice-agent-network:
+    driver: bridge

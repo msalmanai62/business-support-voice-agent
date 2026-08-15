@@ -12,6 +12,9 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from voice_agent.rag_query import rag_query_tool, check_knowledge_base_available
+from settings import get_settings
+
+settings = get_settings()
 
 
 async def test_knowledge_base_available():
@@ -28,8 +31,14 @@ async def test_knowledge_base_available():
     return is_available
 
 
-async def test_rag_query(query: str, k: int = 3, min_score: float = 0.4):
+async def test_rag_query(query: str, k: int = None, min_score: float = None):
     """Test a single RAG query."""
+    # Use settings defaults if not provided
+    if k is None:
+        k = settings.RAG_TOP_K
+    if min_score is None:
+        min_score = settings.RAG_MIN_SCORE
+    
     print(f"\n--- Query: '{query}' ---")
     print(f"Parameters: k={k}, min_score={min_score}")
     
@@ -80,7 +89,7 @@ async def main():
     print("=" * 80)
     
     for query in test_queries:
-        await test_rag_query(query, k=3, min_score=0.4)
+        await test_rag_query(query)
     
     # Test with different parameters
     print("\n" + "=" * 80)
@@ -88,10 +97,10 @@ async def main():
     print("=" * 80)
     
     # Test with more results
-    await test_rag_query("What are your services?", k=5, min_score=0.4)
+    await test_rag_query("What are your services?", k=5)
     
     # Test with higher threshold
-    await test_rag_query("Tell me about your company", k=3, min_score=0.7)
+    await test_rag_query("Tell me about your company", min_score=0.8)
     
     print("\n" + "=" * 80)
     print("All RAG query tests completed!")

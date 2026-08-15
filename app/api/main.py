@@ -5,6 +5,22 @@ Provides endpoints for call management, logs, DNC list, and knowledge base opera
 
 import sys
 import os
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+# Clean DATABASE_URL and DIRECT_URL to prevent psycopg2 from failing on invalid query options
+for env_key in ["DATABASE_URL", "DIRECT_URL"]:
+    val = os.environ.get(env_key)
+    if val and "prepared_statement_cache_size" in val:
+        if "?" in val:
+            base_url, query_params = val.split("?", 1)
+            cleaned_params = "&".join(
+                p for p in query_params.split("&") if not p.startswith("prepared_statement_cache_size")
+            )
+            os.environ[env_key] = f"{base_url}?{cleaned_params}" if cleaned_params else base_url
+
 parent_dir = os.getcwd()
 pkg = f"{parent_dir}/voice_agent"
 if pkg not in sys.path:
@@ -21,8 +37,8 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 import os
 
-from app.config.settings import get_settings
-from voice_agent.database import init_database, async_engine, sync_engine
+from voice_agent.settings import get_settings
+from voice_agent.database import async_engine, init_async_database
 from app.api.routers import calls, logs, dnc, knowledge_base, system, consultations
 
 # Configure logging
@@ -43,7 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     logger.info("Starting up Voice Agent API...")
     try:
         # Initialize database tables if they don't exist
-        init_database()
+        await init_async_database()
         logger.info("Database initialized successfully")
     except Exception as e:
         logger.error(f"Database initialization failed: {e}")
@@ -54,8 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # Shutdown
     logger.info("Shutting down Voice Agent API...")
     try:
-        async_engine.dispose()
-        sync_engine.dispose()
+        await async_engine.dispose()
         logger.info("Database connections closed")
     except Exception as e:
         logger.error(f"Error during shutdown: {e}")

@@ -1,6 +1,8 @@
 """
 Async Redis Client for Kill Switch and Caching
 """
+from dotenv import load_dotenv
+load_dotenv()
 
 import logging
 import os
@@ -233,16 +235,30 @@ class RedisClient:
 _redis_client: Optional[RedisClient] = None
 
 
-async def get_redis_client() -> RedisClient:
-    """Get or create global Redis client"""
+def get_redis_client() -> RedisClient:
+    """Get or create global Redis client synchronously"""
     global _redis_client
 
     if _redis_client is None:
         _redis_client = RedisClient()
-        await _redis_client.initialize()
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_running():
+                loop.create_task(_redis_client.initialize())
+            else:
+                asyncio.run(_redis_client.initialize())
+        except RuntimeError:
+            pass
 
     elif not _redis_client.is_enabled:
-        await _redis_client.initialize()
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_running():
+                loop.create_task(_redis_client.initialize())
+        except RuntimeError:
+            pass
 
     return _redis_client
 
@@ -251,7 +267,7 @@ async def check_kill_switch(
     key: str = "voice_agent:kill_switch",
 ) -> bool:
     """Convenience function to check kill switch"""
-    client = await get_redis_client()
+    client = get_redis_client()
     return await client.check_kill_switch(key)
 
 
@@ -262,7 +278,7 @@ async def toggle_kill_switch(
     """
     Toggle the kill switch on or off.
     """
-    client = await get_redis_client()
+    client = get_redis_client()
 
     if not client.is_enabled:
         os.environ["KILL_SWITCH"] = "true" if enabled else "false"

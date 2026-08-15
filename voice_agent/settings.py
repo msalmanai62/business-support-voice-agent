@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    SQLALCHEMY_ECHO: bool = False
     
     # Database
     DATABASE_URL: Optional[str] = None
@@ -38,8 +39,11 @@ class Settings(BaseSettings):
     LIVEKIT_API_SECRET: str = ""
     SIP_TRUNK_ID: Optional[str] = None
     
-    # OpenAI
+    # AI Services
     OPENAI_API_KEY: str = ""
+    CARTESIA_API_KEY: str = ""
+    DEEPGRAM_API_KEY: str = ""
+    GOOGLE_API_KEY: str = ""
     
     # Pinecone (RAG)
     PINECONE_API_KEY: str = ""
@@ -50,14 +54,24 @@ class Settings(BaseSettings):
     # RAG Configuration
     RAG_CHUNK_SIZE: int = 1000
     RAG_CHUNK_OVERLAP: int = 200
-    RAG_MIN_SCORE: float = 0.7
+    RAG_MIN_SCORE: float = 0.4
+    RAG_TOP_K: int = 3
     
-    # Call Transfer
+    # Telephony
     TRANSFER_PHONE_NUMBER: Optional[str] = None
+    TWILIO_ACCOUNT_SID: Optional[str] = None
+    TWILIO_AUTH_TOKEN: Optional[str] = None
+    TRUNK_SID: Optional[str] = None
+    TWILIO_NUMBER: Optional[str] = None
     
     # Organization
-    ORG_NAME: str = "Business Support"
+    ORG_NAME: str = "Codingtron Private Limited"
+    ORG_DESCRIPTION: str = "DevOps and Cloud Solutions"
     CALLBACK_NUMBER: Optional[str] = None
+    
+    # Agent Configuration
+    OUTBOUND_RING_TIMEOUT_SECONDS: int = 30
+    VOICE_AGENT_DEV_MODE: bool = True
     
     # Retry Policy Defaults
     DEFAULT_MAX_ATTEMPTS: int = 3
@@ -69,6 +83,17 @@ class Settings(BaseSettings):
         """Get database URL, building from components if not set"""
         if self.DATABASE_URL:
             return self.DATABASE_URL
+        return f"postgresql+asyncpg://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+    
+    @property
+    def sync_database_url(self) -> str:
+        """Get sync database URL for SQLAlchemy sync operations"""
+        if self.DATABASE_URL:
+            # Convert async URL to sync if needed
+            url = self.DATABASE_URL
+            if url.startswith("postgresql+asyncpg://"):
+                return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+            return url
         return f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
     
     class Config:

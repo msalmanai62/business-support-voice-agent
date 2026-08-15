@@ -26,7 +26,7 @@ from app.api.dependencies import get_async_db_session
 from voice_agent.db_operations import CallSessionRepo, DNCRepo
 from voice_agent.models import CallSession as CallSessionModel
 from voice_agent.redis_client import check_kill_switch
-from scripts.outbound_call import initiate_outbound_call_async
+from voice_agent.outbound_call import initiate_outbound_call_async
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,6 @@ router = APIRouter()
 @router.post("/outbound", response_model=OutboundCallResponse, status_code=status.HTTP_202_ACCEPTED)
 async def make_outbound_call(
     request: OutboundCallRequest,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_async_db_session),
 ) -> OutboundCallResponse:
     """
@@ -53,7 +52,7 @@ async def make_outbound_call(
     """
     try:
         # Check kill switch
-        if check_kill_switch():
+        if await check_kill_switch():
             logger.warning("Kill switch is ON - outbound call blocked")
             return OutboundCallResponse(
                 success=False,
@@ -76,10 +75,6 @@ async def make_outbound_call(
             phone_number=request.contact.phone_e164,
             contact_name=request.contact.name,
             context=request.context,
-            call_window_start=request.contact.call_window_start,
-            call_window_end=request.contact.call_window_end,
-            timezone=request.contact.timezone,
-            skip_validation=request.skip_validation
         )
         
         return OutboundCallResponse(**result)
@@ -279,6 +274,35 @@ async def get_call_by_correlation(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get call details: {str(e)}"
+        )
+
+
+@router.delete("/{call_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_call(
+    call_id: UUID,
+    db: AsyncSession = Depends(get_async_db_session),
+):
+    """
+    Delete a specific call session.
+    """
+    try:
+        call = await CallSessionRepo.get_call_session_by_id(session=db, session_id=call_id)
+        if not call:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Call with ID {call_id} not found"
+            )
+        
+        await db.delete(call)
+        await db.commit()
+        logger.info(f"Deleted call session {call_id} from API")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting call: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete call: {str(e)}"
         )
 
 

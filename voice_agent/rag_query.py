@@ -7,11 +7,15 @@ import logging
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 
-from voice_agent.rag import query_knowledge_base
-from voice_agent.database import get_async_db_session
-from voice_agent.db_operations import RAGQueryRepo
+from rag import query_knowledge_base
+from database import get_async_db_session
+from db_operations import RAGQueryRepo
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+# Get settings
+settings = get_settings()
 
 
 @dataclass
@@ -26,9 +30,8 @@ class RAGResult:
 async def rag_query_tool(
     query: str,
     call_session_id: Optional[str] = None,
-    k: int = 3,
+    k: Optional[int] = None,
     source_tag: Optional[str] = None,
-    min_score: float = 0.4
 ) -> str:
     """
     Query the knowledge base for information.
@@ -41,9 +44,9 @@ async def rag_query_tool(
     Args:
         query: The question or topic to search for
         call_session_id: Current call session ID for logging
-        k: Number of results to retrieve
+        k: Number of results to retrieve (defaults to RAG_TOP_K from settings)
         source_tag: Optional filter by source tag
-        min_score: Minimum relevance score threshold
+        min_score: Minimum relevance score threshold (defaults to RAG_MIN_SCORE from settings)
         
     Returns:
         Formatted response with relevant information
@@ -51,12 +54,15 @@ async def rag_query_tool(
     try:
         logger.info(f"[RAG Tool] Query: '{query}'")
         
+        # Use settings defaults if not provided
+        if k is None:
+            k = settings.RAG_TOP_K
         # Query the knowledge base
         results = await query_knowledge_base(
             query=query,
             k=k,
             source_tag=None,
-            min_score=min_score
+            min_score=settings.RAG_MIN_SCORE
         )
         
         if not results:
@@ -112,7 +118,7 @@ async def check_knowledge_base_available() -> bool:
         # Try a simple query to check if namespace has data
         results = await query_knowledge_base(
             query="test",
-            k=1
+            k=1  # Use minimal k for availability check
         )
         return True  # If query succeeds, KB is available
     except Exception:

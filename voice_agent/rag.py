@@ -7,7 +7,6 @@ All I/O bound blocking calls are run in thread pools using asyncio.to_thread to 
 import asyncio
 import hashlib
 import logging
-import os
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 
@@ -17,22 +16,23 @@ from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_core.documents import Document
 from langchain_pinecone.vectorstores import Pinecone as PineconeVectorStore
 from pinecone import Pinecone, ServerlessSpec
-from dotenv import load_dotenv
 
-load_dotenv(override=True)
-
-from voice_agent.models import DocumentType
+from models import DocumentType
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Configuration from environment
-CHUNK_SIZE = int(os.environ.get("RAG_CHUNK_SIZE", "1000"))
-CHUNK_OVERLAP = int(os.environ.get("RAG_CHUNK_OVERLAP", "200"))
-PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY", "")
-PINECONE_INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "voice-agent-kb")
-PINECONE_CLOUD = os.environ.get("PINECONE_CLOUD", "aws")
-PINECONE_REGION = os.environ.get("PINECONE_REGION", "us-east-1")
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+# Get settings
+settings = get_settings()
+
+# Configuration from settings
+CHUNK_SIZE = settings.RAG_CHUNK_SIZE
+CHUNK_OVERLAP = settings.RAG_CHUNK_OVERLAP
+PINECONE_API_KEY = settings.PINECONE_API_KEY
+PINECONE_INDEX_NAME = settings.PINECONE_INDEX_NAME
+PINECONE_CLOUD = settings.PINECONE_CLOUD
+PINECONE_REGION = settings.PINECONE_REGION
+GOOGLE_API_KEY = settings.GOOGLE_API_KEY
 
 
 def get_pinecone_client() -> Pinecone:
@@ -162,8 +162,8 @@ async def ingest_documents(
     Returns:
         Dictionary with ingestion results
     """
-    from voice_agent.database import get_async_db_session
-    from voice_agent.db_operations import KnowledgeDocumentRepo
+    from database import get_async_db_session
+    from db_operations import KnowledgeDocumentRepo
     
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -263,24 +263,29 @@ async def ingest_documents(
 
 async def query_knowledge_base(
     query: str,
-    k: int = 5,
+    k: Optional[int] = None,
     source_tag: Optional[str] = None,
     metadata_filters: Optional[Dict[str, Any]] = None,
-    min_score: float = 0.4
+    min_score: Optional[float] = None
 ) -> List[Dict[str, Any]]:
     """
     Query the knowledge base for relevant documents (async/non-blocking).
     
     Args:
         query: Search query string
-        k: Number of results to return
+        k: Number of results to return (defaults to RAG_TOP_K from settings)
         source_tag: Filter by source type (used for metadata filtering, not namespace)
         metadata_filters: Additional metadata filters
-        min_score: Minimum similarity score threshold
+        min_score: Minimum similarity score threshold (defaults to RAG_MIN_SCORE from settings)
         
     Returns:
         List of dictionaries with content, source, score, and metadata
     """
+    # Use settings defaults if not provided
+    if k is None:
+        k = settings.RAG_TOP_K
+    if min_score is None:
+        min_score = settings.RAG_MIN_SCORE
     
     try:
         vector_store = await get_vector_store()
@@ -383,12 +388,11 @@ if __name__ == "__main__":
     print("=" * 50)
     
     async def query_example():
-        query = "What services does CodingTron provide?"
+        query = "What services does Codingtron provide?"
         print(f"Query: {query}")
         
         results = await query_knowledge_base(
             query=query,
-            k=3,
             source_tag='codingtron'
         )
         
