@@ -30,7 +30,6 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
-
 from livekit import api, agents, rtc
 from livekit.agents import (
     AgentSession,
@@ -40,7 +39,7 @@ from livekit.agents import (
     inference,
     TurnHandlingOptions,
 )
-from livekit.plugins import silero
+from livekit.plugins import silero, google
 from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.inference import TurnDetector
 
@@ -61,7 +60,7 @@ logger = logging.getLogger(__name__)
 # Agent configuration
 # ============================================================
 settings = get_settings()
-
+AGENT_NAME="business-support-agent-v3"
 AGENT_VERSION = "business-support-agent-3.0.0"
 LIVEKIT_URL = settings.LIVEKIT_URL
 LIVEKIT_API_KEY = settings.LIVEKIT_API_KEY
@@ -730,7 +729,7 @@ async def _persist_dnc_blocked_call(voice_trigger: VoiceTrigger, direction: Call
         logger.error(f"Failed to persist DNC-blocked call record for {voice_trigger.voice_trigger_id}: {e}")
 
 
-@server.rtc_session(agent_name="business-support-agent")
+@server.rtc_session(agent_name=AGENT_NAME)
 async def business_support_agent(ctx: agents.JobContext):
     """Main entrypoint for the Business Support voice agent (telephony + web)."""
     logger.info("Business Support Voice Agent starting...")
@@ -915,16 +914,12 @@ async def business_support_agent(ctx: agents.JobContext):
     # ------------------------------------------------------------------
     # Build AgentSession (STT → LLM → TTS pipeline)
     # ------------------------------------------------------------------
+
     session = AgentSession(
-        stt=inference.STT(model="deepgram/nova-3", language="multi"),
-        llm=inference.LLM(model="openai/gpt-4o"),
-        tts=inference.TTS(
-            model="cartesia/sonic-3",
-            voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",
-        ),
-        vad=silero.VAD.load(),
-        turn_handling=TurnHandlingOptions(
-            turn_detection=TurnDetector(),
+        llm=google.realtime.RealtimeModel(
+            voice="Puck",
+            temperature=0.8,
+            instructions="You are a helpful assistant",
         ),
     )
 
