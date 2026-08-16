@@ -8,11 +8,12 @@ load_dotenv()
 import os
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     create_async_engine,
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
 )
@@ -20,6 +21,9 @@ from sqlalchemy.ext.asyncio import (
 from models import Base
 
 logger = logging.getLogger(__name__)
+
+_async_engine: Optional[AsyncEngine] = None
+_AsyncSessionLocal = None
 
 
 def get_async_database_url() -> str:
@@ -38,40 +42,67 @@ def get_async_database_url() -> str:
     return url
 
 
-async_engine = create_async_engine(
-    get_async_database_url(),
+def get_async_engine() -> AsyncEngine:
+    """
+    Lazily create the database engine.
 
-    pool_size=10,
-    max_overflow=10,
-    pool_timeout=30,
-    pool_recycle=1800,
+    This is important for LiveKit because the agent module
+    can be imported during Docker build when DATABASE_URL
+    is not available yet.
+    """
 
-    pool_pre_ping=True,
-    pool_use_lifo=True,
+    global _async_engine
 
-    echo=os.environ.get(
-        "SQLALCHEMY_ECHO",
-        "false"
-    ).lower() == "true",
+    if _async_engine is None:
+        _async_engine = create_async_engine(
+            get_async_database_url(),
 
-    connect_args={
-        "timeout": 10,
-        "command_timeout": 30,
-    },
-)
+            pool_size=10,
+            max_overflow=10,
+            pool_timeout=30,
+            pool_recycle=1800,
+
+            pool_pre_ping=True,
+            pool_use_lifo=True,
+
+            echo=os.environ.get(
+                "SQLALCHEMY_ECHO",
+                "false"
+            ).lower() == "true",
+
+            connect_args={
+                "timeout": 10,
+                "command_timeout": 30,
+                "statement_cache_size": 0,
+            },
+        )
+
+    return _async_engine
 
 
-AsyncSessionLocal = async_sessionmaker(
-    async_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False,
-    autocommit=False,
-)
+def get_session_factory():
+    """
+    Lazily create the async session factory.
+    """
+
+    global _AsyncSessionLocal
+
+    if _AsyncSessionLocal is None:
+        _AsyncSessionLocal = async_sessionmaker(
+            get_async_engine(),
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+            autocommit=False,
+        )
+
+    return _AsyncSessionLocal
 
 
 @asynccontextmanager
 async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
+
+    AsyncSessionLocal = get_session_factory()
 
     async with AsyncSessionLocal() as session:
         try:
@@ -80,10 +111,12 @@ async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
 
         except Exception as e:
             await session.rollback()
+
             logger.error(
                 "Database session rollback: %s",
                 e,
             )
+
             raise
 
         finally:
@@ -92,6 +125,8 @@ async def get_async_db_session() -> AsyncGenerator[AsyncSession, None]:
 
 async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
 
+    AsyncSessionLocal = get_session_factory()
+
     async with AsyncSessionLocal() as session:
         try:
             yield session
@@ -99,10 +134,12 @@ async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
 
         except Exception as e:
             await session.rollback()
+
             logger.error(
                 "Database session rollback: %s",
                 e,
             )
+
             raise
 
         finally:
@@ -111,7 +148,9 @@ async def get_async_db() -> AsyncGenerator[AsyncSession, None]:
 
 async def init_async_database():
 
-    async with async_engine.begin() as conn:
+    engine = get_async_engine()
+
+    async with engine.begin() as conn:
         await conn.run_sync(
             Base.metadata.create_all
         )
@@ -119,7 +158,9 @@ async def init_async_database():
 
 async def drop_all_async_tables():
 
-    async with async_engine.begin() as conn:
+    engine = get_async_engine()
+
+    async with engine.begin() as conn:
         await conn.run_sync(
             Base.metadata.drop_all
         )
@@ -128,6 +169,8 @@ async def drop_all_async_tables():
 async def health_check_async() -> bool:
 
     try:
+        AsyncSessionLocal = get_session_factory()
+
         async with AsyncSessionLocal() as session:
             await session.execute(
                 text("SELECT 1")
@@ -136,8 +179,10 @@ async def health_check_async() -> bool:
         return True
 
     except Exception as e:
+
         logger.error(
             "Database health check failed: %s",
             e,
         )
+
         return False
