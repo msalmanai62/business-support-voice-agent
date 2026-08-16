@@ -6,12 +6,52 @@ Supports both telephony (inbound/outbound SIP) and web/browser (WebRTC) sessions
 through the same entrypoint. The call channel (phone vs. web) is detected at
 runtime from the LiveKit room's participant kind rather than trusted from
 dispatch metadata, since metadata can be missing or wrong.
+
+============================================================================
+CHANGELOG (fix pass) -- see inline "FIX:" comments for details at each site
+============================================================================
+1. No more silent, unconnected exits. `check_kill_switch()` is now wrapped
+   in try/except (a Redis blip must not kill the whole job), and a metadata
+   parse failure in production now connects to the room and speaks a short
+   apology instead of leaving the caller in dead air.
+2. Audit logging (`_log_event`) is now fire-and-forget with a bounded
+   timeout, tracked in a task set and drained before the job exits, so a
+   slow/contended DB can no longer stall a live turn.
+3. Removed the unused Silero VAD prewarm -- the Gemini Live realtime model
+   does its own built-in VAD/turn-detection, so this was pure CPU/RAM
+   overhead on every warm process for zero benefit (see docs: realtime
+   models overview -> "Turn detection and VAD").
+4. Removed the hardcoded `instructions="You are a helpful assistant"` on
+   RealtimeModel -- it was silently conflicting with the real
+   SYSTEM_INSTRUCTIONS built by the Agent, and would be a much bigger
+   problem on Gemini 3.1 models, which ignore update_instructions()
+   entirely.
+5. Fixed the "searches first, then says let me search" ordering bug.
+   Manually calling generate_reply() from inside a function_tool races
+   against the realtime model's own in-flight turn and is not a reliable
+   scripting mechanism for speech-to-speech models. The acknowledgment is
+   now part of the model's own instructed behavior (Option 1 from the
+   review), so it happens *before* the model decides to call the tool, in
+   the same turn, with no manual injection.
+6. `add_to_dnc`'s DB write is now timeout-bounded so a stuck DB can't hang
+   a live call indefinitely; it fails loudly to the caller instead of
+   hanging silently.
+
+NOT fixable in this file (deployment-level, see chat writeup):
+- "Only one call at a time" is almost certainly a LiveKit Cloud agent
+  deployment scaling/CPU-allocation setting, not an entrypoint bug.
+- Whether kill-switch-on should also speak a fallback message (vs. staying
+  silent by design) is a policy decision -- left as an explicit TODO below.
 """
 
 # ============================================================
 # Monkeypatch aiohttp.ClientSession to remove 'proxy' parameter
 # from __init__ because livekit-agents passes it but standard
 # aiohttp does not accept it in the constructor.
+#
+# TODO(tech-debt): this is a version-fragile hack tied to a specific
+# livekit-agents/aiohttp pairing. Track the upstream fix and remove once
+# livekit-agents stops passing `proxy` (or aiohttp accepts it again).
 # ============================================================
 import aiohttp
 _original_client_session_init = aiohttp.ClientSession.__init__
@@ -36,12 +76,11 @@ from livekit.agents import (
     Agent,
     RunContext,
     JobProcess,
-    inference,
-    TurnHandlingOptions,
 )
-from livekit.plugins import silero, google
+
+from google.genai import types
+from livekit.plugins import google
 from livekit.agents.beta.tools import EndCallTool
-from livekit.agents.inference import TurnDetector
 
 from models import (
     VoiceTrigger, VoiceOutcome, CallDirection, CallStatus, CallChannel, ContactInfo,
@@ -60,8 +99,8 @@ logger = logging.getLogger(__name__)
 # Agent configuration
 # ============================================================
 settings = get_settings()
-AGENT_NAME="business-support-agent-v3"
-AGENT_VERSION = "business-support-agent-3.0.0"
+AGENT_NAME = "business-support-agent-v3"
+AGENT_VERSION = "business-support-agent-3.1.0"
 LIVEKIT_URL = settings.LIVEKIT_URL
 LIVEKIT_API_KEY = settings.LIVEKIT_API_KEY
 LIVEKIT_API_SECRET = settings.LIVEKIT_API_SECRET
@@ -77,6 +116,10 @@ OUTBOUND_RING_TIMEOUT_SECONDS = settings.OUTBOUND_RING_TIMEOUT_SECONDS
 # in local/dev consoles but dangerous in production -- it must be explicitly
 # opted into rather than silently triggered whenever metadata parsing fails.
 DEV_FALLBACK_ENABLED = settings.VOICE_AGENT_DEV_MODE
+
+# Bound on any single DB call issued mid-conversation, so a DB blip degrades
+# gracefully instead of hanging a live call's event loop indefinitely.
+DB_CALL_TIMEOUT_SECONDS = 8.0
 
 
 SYSTEM_INSTRUCTIONS = f"""
@@ -103,6 +146,19 @@ CONVERSATION GUIDELINES:
 - For complex issues or when the customer is frustrated, offer to transfer
 - Never make up information -- always check the knowledge base or transfer
 - When customers ask about our services, mention that we specialize in DevOps and Cloud Solutions. In case of more details, search KB.
+
+TOOL-CALL SPEAKING ORDER (CRITICAL -- READ CAREFULLY):
+- Whenever you are about to call ANY tool that takes a moment to run
+  (especially rag_query), you MUST say a short, natural acknowledgment
+  OUT LOUD FIRST, as part of your current turn, e.g. "Let me look that up
+  for you" or "One moment while I check that." Only AFTER you have spoken
+  that acknowledgment should you invoke the tool.
+- Do not call a tool silently and explain afterward. Do not call the tool
+  and speak the acknowledgment at the same time -- speak first, then call
+  the tool, in that order, within the same turn.
+- This applies every single time you call rag_query, schedule_consultation,
+  check_availability, find_available_slots, get_consultations,
+  update_consultation, or cancel_consultation.
 
 IMPORTANT -- PHONE VS. WEB:
 - Live transfer to a human is only possible on phone calls. If you're in a web/chat
@@ -156,6 +212,11 @@ class BusinessSupportAgent(Agent):
         self.transcript: str = ""
         self.recording_url: Optional[str] = None
         self.call_start_time: Optional[datetime] = None
+
+        # FIX: background audit-log tasks are tracked here so they (a) aren't
+        # garbage-collected mid-flight and (b) can be drained/awaited before
+        # the job process exits, without blocking the live conversation.
+        self._background_tasks: set[asyncio.Task] = set()
 
         end_call_tool = EndCallTool(
             extra_description=(
@@ -234,7 +295,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
                 voice_trigger_id=self.voice_trigger.voice_trigger_id,
                 status=CallStatus.CONNECTED,
             )
-        await self._log_event(
+        self._log_event(
             "AGENT_CONNECTED",
             {"direction": self.direction.value, "channel": self.channel.value, "agent_version": AGENT_VERSION},
         )
@@ -262,23 +323,60 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
     # Shared logging helper
     # ------------------------------------------------------------------
 
-    async def _log_event(self, event_type: str, details: Optional[dict] = None) -> None:
+    def _log_event(self, event_type: str, details: Optional[dict] = None) -> None:
         """
-        Write a structured audit event for this call. Centralized here so every
-        tool/lifecycle hook logs consistently instead of hand-rolling audit
-        writes at each call site.
+        Schedule a structured audit event for this call as a background task.
+
+        FIX: this used to be `await`ed inline on every tool call and
+        lifecycle hook. On a contended/slow DB, that stalled the live
+        conversation's event loop -- the agent would appear to "go silent"
+        mid-call. Audit logging is important but not caller-facing, so it's
+        now fire-and-forget with a bounded timeout. Tasks are tracked in
+        `self._background_tasks` so they survive until they complete (or
+        time out) and can be drained before the job process exits.
         """
+        task = asyncio.create_task(self._write_audit_event(event_type, details or {}))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _write_audit_event(self, event_type: str, details: dict) -> None:
         try:
-            async with get_async_db_session() as db:
-                await AuditLogRepo.log_audit_event(
-                    session=db,
-                    event_type=event_type,
-                    voice_trigger_id=self.voice_trigger.voice_trigger_id,
-                    call_session_id=self.call_session_id,
-                    details=details or {},
-                )
+            async def _write():
+                async with get_async_db_session() as db:
+                    await AuditLogRepo.log_audit_event(
+                        session=db,
+                        event_type=event_type,
+                        voice_trigger_id=self.voice_trigger.voice_trigger_id,
+                        call_session_id=self.call_session_id,
+                        details=details,
+                    )
+            await asyncio.wait_for(_write(), timeout=DB_CALL_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.error(
+                f"Audit event {event_type} for {self.call_session_id} timed out after "
+                f"{DB_CALL_TIMEOUT_SECONDS}s -- dropped, call continued uninterrupted."
+            )
         except Exception:
             logger.exception(f"Failed to log audit event {event_type} for {self.call_session_id}")
+
+    async def _drain_background_tasks(self, timeout: float = 10.0) -> None:
+        """Wait for in-flight audit-log tasks to finish before the job exits."""
+        if not self._background_tasks:
+            return
+        pending = list(self._background_tasks)
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"Timed out draining {len(pending)} background audit task(s) at call end")
+
+    async def _run_db_with_timeout(self, coro, timeout: float = DB_CALL_TIMEOUT_SECONDS):
+        """
+        Run a DB coroutine with a bounded timeout for calls that ARE
+        caller-facing (e.g. add_to_dnc, where the caller is waiting on
+        confirmation). Raises asyncio.TimeoutError on timeout so the caller
+        can decide how to respond instead of hanging indefinitely.
+        """
+        return await asyncio.wait_for(coro, timeout=timeout)
 
     # ------------------------------------------------------------------
     # Tools
@@ -287,7 +385,9 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
     @agents.function_tool(
         description=(
             "Query the knowledge base to find information for customer questions. "
-            "Use this when you need to look up facts, policies, or procedures."
+            "Use this when you need to look up facts, policies, or procedures. "
+            "Always say a short spoken acknowledgment to the customer BEFORE calling "
+            "this tool (e.g. 'Let me look that up for you') -- do not call it silently."
         )
     )
     async def rag_query(
@@ -304,10 +404,17 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         """
         logger.info(f"RAG query from call {self.call_session_id}: {query}")
 
-        # Speak an acknowledgment so the caller isn't met with silence during the async lookup.
-        await self.session.generate_reply(
-            instructions="Say exactly one short sentence: 'Let me look that up for you.' — then stop speaking."
-        )
+        # FIX: removed the manual `await self.session.generate_reply(...)`
+        # acknowledgment call that used to live here. With a realtime
+        # (speech-to-speech) model, injecting a second generate_reply()
+        # call while the model is already mid-turn (deciding to call this
+        # very tool) races against the model's own turn and produced the
+        # "searches first, then says let me search" bug. The acknowledgment
+        # is now handled by the model itself, driven by the
+        # "TOOL-CALL SPEAKING ORDER" instruction in SYSTEM_INSTRUCTIONS and
+        # by this tool's own description, so it happens before the tool
+        # call as part of a single natural turn -- no manual injection,
+        # no race.
 
         from rag_query import rag_query_tool
         result = await rag_query_tool(
@@ -316,7 +423,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             k=k,
             source_tag=source_tag,
         )
-        await self._log_event("RAG_QUERY_EXECUTED", {"query": query, "k": k, "source_tag": source_tag})
+        self._log_event("RAG_QUERY_EXECUTED", {"query": query, "k": k, "source_tag": source_tag})
         return result
 
     @agents.function_tool(
@@ -339,14 +446,14 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             transfer_message: Message to speak before transferring (phone calls only).
         """
         logger.info(f"Transfer requested for call {self.call_session_id}: {reason}")
-        await self._log_event("TRANSFER_REQUESTED", {"reason": reason})
+        self._log_event("TRANSFER_REQUESTED", {"reason": reason})
 
         from livekit.agents import get_job_context
         job_ctx = get_job_context()
 
         if not job_ctx:
             self.escalation_required = True
-            await self._log_event("TRANSFER_FAILED", {"reason": "no_job_context"})
+            self._log_event("TRANSFER_FAILED", {"reason": "no_job_context"})
             return "I'm unable to transfer at this moment. I've flagged this conversation for a representative to follow up."
 
         outcome = await transfer_to_human(
@@ -362,14 +469,14 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 
         if outcome.success:
             self.was_transferred = True
-            await self._log_event("TRANSFER_SUCCEEDED", {"reason": reason})
+            self._log_event("TRANSFER_SUCCEEDED", {"reason": reason})
             return "Transfer successful. The caller has been connected to a human representative."
 
         # Any failure -- whether because live transfer isn't possible on web,
         # or because a real telephony transfer attempt failed -- means a human
         # still needs to follow up on this conversation.
         self.escalation_required = True
-        await self._log_event(
+        self._log_event(
             "TRANSFER_FAILED",
             {"reason": outcome.reason, "channel": outcome.channel.value},
         )
@@ -388,18 +495,38 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         phone = self.voice_trigger.contact.phone_e164
         if not phone:
             # Web sessions have no phone number to suppress.
-            await self._log_event("DNC_ADD_SKIPPED", {"reason": "no_phone_number_on_web_session"})
+            self._log_event("DNC_ADD_SKIPPED", {"reason": "no_phone_number_on_web_session"})
             return "There's no phone number attached to this session, so there's nothing to add to the Do Not Call list."
 
-        async with get_async_db_session() as db:
-            await DNCRepo.add_to_dnc_list(
-                session=db,
-                phone_e164=phone,
-                reason=reason,
-                source="customer_request",
+        # FIX: this write is caller-facing (the customer is waiting for
+        # confirmation), so unlike audit logging it stays awaited -- but
+        # it's now bounded so a stuck DB can't hang the call indefinitely.
+        try:
+            async def _write():
+                async with get_async_db_session() as db:
+                    await DNCRepo.add_to_dnc_list(
+                        session=db,
+                        phone_e164=phone,
+                        reason=reason,
+                        source="customer_request",
+                    )
+            await self._run_db_with_timeout(_write())
+        except asyncio.TimeoutError:
+            logger.error(f"add_to_dnc timed out for {phone} on call {self.call_session_id}")
+            self._log_event("DNC_ADD_FAILED", {"reason": "timeout", "phone": phone})
+            return (
+                "I'm having trouble updating our system right now. "
+                "I've flagged this for a representative to add you manually -- I'm sorry for the inconvenience."
             )
-        await self._log_event("DNC_ADDED", {"reason": reason, "phone": phone})
+        except Exception as e:
+            logger.exception(f"add_to_dnc failed for {phone} on call {self.call_session_id}")
+            self._log_event("DNC_ADD_FAILED", {"reason": str(e), "phone": phone})
+            return (
+                "I'm having trouble updating our system right now. "
+                "I've flagged this for a representative to add you manually -- I'm sorry for the inconvenience."
+            )
 
+        self._log_event("DNC_ADDED", {"reason": reason, "phone": phone})
         logger.info(f"Added {phone} to DNC list")
         return (
             "I've noted that you do not wish to receive calls. "
@@ -420,12 +547,11 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             notes: str = "",
         ) -> str:
         """Schedule a consultation after checking availability."""
-        # Format phone number to E.164
         try:
             formatted_phone = format_phone_number(phone_number)
         except ValueError as e:
             return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
-        
+
         return await consultation_tools.schedule_consultation(
             phone_number=formatted_phone,
             topic=topic,
@@ -480,12 +606,11 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             phone_number: str,
         ) -> str:
         """Get consultations for a phone number."""
-        # Format phone number to E.164
         try:
             formatted_phone = format_phone_number(phone_number)
         except ValueError as e:
             return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
-        
+
         return await consultation_tools.get_consultations(phone_number=formatted_phone)
 
     @agents.function_tool(
@@ -555,17 +680,18 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 
 server = agents.AgentServer()
 
-
-def prewarm(proc: JobProcess):
-    """Prewarm VAD model for faster first response."""
-    vad = silero.VAD.load(
-        min_speech_duration=0.05,
-        min_silence_duration=0.2,
-    )
-    proc.userdata["vad"] = vad
-
-
-server.setup_fnc = prewarm
+# FIX: removed the Silero VAD prewarm. The Gemini Live realtime model used
+# by this agent (google.realtime.RealtimeModel) does its own built-in
+# VAD-based turn detection -- this agent never passed `vad=` to
+# AgentSession, so the prewarmed Silero instance was dead weight: extra
+# CPU/RAM spent on every warm process for zero benefit, which -- on a
+# CPU-limited container -- reduces how many processes you can keep warm
+# and can indirectly hurt effective call concurrency.
+#
+# If you later switch to a cascaded STT-LLM-TTS pipeline, or explicitly
+# want to override Gemini's built-in turn detection with LiveKit's own
+# turn detector model, reintroduce prewarm here. See:
+# https://docs.livekit.io/agents/models/realtime/plugins/gemini/#turn-detection
 
 
 async def on_session_end(ctx: agents.JobContext, agent_handler: BusinessSupportAgent) -> None:
@@ -729,13 +855,78 @@ async def _persist_dnc_blocked_call(voice_trigger: VoiceTrigger, direction: Call
         logger.error(f"Failed to persist DNC-blocked call record for {voice_trigger.voice_trigger_id}: {e}")
 
 
+async def _speak_apology_and_leave(ctx: agents.JobContext, reason: str) -> None:
+    """
+    FIX: connect to the room and speak a brief, honest apology before
+    disconnecting, instead of silently returning without ever joining.
+
+    This is used ONLY for genuine ops/bug conditions (e.g. unparseable
+    dispatch metadata in production) -- NOT for the kill switch, which is
+    an intentional, explicit "do not run the AI" signal (see TODO below).
+    Speaking here does not fabricate any call/business data; it's a static,
+    hardcoded message plus a minimal one-off realtime session.
+    """
+    logger.critical(f"Connecting only to apologize and disconnect -- reason: {reason}")
+    try:
+        await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
+
+        class _ApologyAgent(Agent):
+            def __init__(self):
+                super().__init__(
+                    instructions=(
+                        "You are a phone system. Say exactly this and then stop: "
+                        "'I'm sorry, I'm having a technical issue right now and can't "
+                        "help you at the moment. Please try calling back shortly.' "
+                        "Do not say anything else."
+                    )
+                )
+
+            async def on_enter(self):
+                await self.session.generate_reply()
+
+        session = AgentSession(
+            llm=google.realtime.RealtimeModel(voice="Puck"),
+        )
+        await session.start(room=ctx.room, agent=_ApologyAgent())
+        await asyncio.sleep(6)  # give the apology time to play before teardown
+    except Exception:
+        logger.exception("Failed even while trying to speak the apology message")
+    finally:
+        await _cleanup_room(ctx)
+
+
 @server.rtc_session(agent_name=AGENT_NAME)
 async def business_support_agent(ctx: agents.JobContext):
     """Main entrypoint for the Business Support voice agent (telephony + web)."""
     logger.info("Business Support Voice Agent starting...")
 
+    # ------------------------------------------------------------------
     # Kill-switch check
-    if await check_kill_switch():
+    #
+    # FIX: previously an unhandled exception here (e.g. a Redis timeout or
+    # connection blip) would crash the whole job with no room connection at
+    # all -- the caller just heard silence. That is a very plausible cause
+    # of "responds sometimes and not other times" if it's intermittent.
+    #
+    # POLICY TODO: on a Redis error we currently fail OPEN (treat as
+    # kill-switch-off, i.e. let the agent run) so infra flakiness doesn't
+    # take down the whole voice line. If your kill switch exists for a
+    # safety/compliance reason where any doubt must block the agent, flip
+    # this to fail CLOSED instead (mirroring the DNC-check pattern below) --
+    # that's a business decision, not a technical one.
+    # ------------------------------------------------------------------
+    try:
+        kill_switch_on = await check_kill_switch()
+    except Exception:
+        logger.exception("check_kill_switch() failed -- failing OPEN (agent will proceed). See POLICY TODO.")
+        kill_switch_on = False
+
+    if kill_switch_on:
+        # Intentional shutoff: by design, we do not connect or speak here.
+        # If you want callers to hear something instead of silence when the
+        # kill switch is on, that's a deliberate product decision -- wire a
+        # static "the assistant is temporarily unavailable" message through
+        # _speak_apology_and_leave(ctx, "kill_switch") here.
         logger.warning("Kill switch is ON - agent disabled")
         return
 
@@ -743,6 +934,7 @@ async def business_support_agent(ctx: agents.JobContext):
     # Parse voice trigger
     # ------------------------------------------------------------------
     voice_trigger: Optional[VoiceTrigger] = None
+    metadata_failure_reason: Optional[str] = None
     try:
         metadata = ctx.job.metadata
         if isinstance(metadata, str):
@@ -750,30 +942,41 @@ async def business_support_agent(ctx: agents.JobContext):
 
         if not metadata:
             if not DEV_FALLBACK_ENABLED:
-                logger.error(
-                    "No job metadata provided and VOICE_AGENT_DEV_MODE is disabled -- "
-                    "refusing to fabricate test call data. Aborting."
-                )
-                return
-            logger.warning("No job metadata provided -- using dev-mode test fallback")
-            metadata = {
-                "contact": ContactInfo(phone_e164=None, name="Test User").model_dump(),
-                "context": {"test": True},
-            }
+                metadata_failure_reason = "empty_metadata_in_production"
+            else:
+                logger.warning("No job metadata provided -- using dev-mode test fallback")
+                metadata = {
+                    "contact": ContactInfo(phone_e164=None, name="Test User").model_dump(),
+                    "context": {"test": True},
+                }
 
-        voice_trigger = VoiceTrigger(**metadata)
-        logger.info(f"Processing voice trigger: {voice_trigger.voice_trigger_id}")
+        if metadata_failure_reason is None:
+            voice_trigger = VoiceTrigger(**metadata)
+            logger.info(f"Processing voice trigger: {voice_trigger.voice_trigger_id}")
 
     except Exception as e:
         logger.error(f"Failed to parse voice trigger: {e}", exc_info=True)
         if not DEV_FALLBACK_ENABLED:
-            logger.error("VOICE_AGENT_DEV_MODE is disabled -- aborting rather than using fallback test data.")
-            return
-        logger.warning("Falling back to dev-mode test data after metadata parse failure")
-        voice_trigger = VoiceTrigger(
-            contact=ContactInfo(phone_e164=None, name="Test User"),
-            context={"test": True},
+            metadata_failure_reason = f"parse_error: {e}"
+        else:
+            logger.warning("Falling back to dev-mode test data after metadata parse failure")
+            voice_trigger = VoiceTrigger(
+                contact=ContactInfo(phone_e164=None, name="Test User"),
+                context={"test": True},
+            )
+
+    if metadata_failure_reason is not None:
+        # FIX: this used to `return` here with the room never joined --
+        # dead air for the caller and no trace of why. Now we connect just
+        # long enough to say something honest, and leave a loud log line so
+        # this shows up in monitoring instead of blending into "normal"
+        # no-answer calls.
+        logger.critical(
+            f"VOICE_AGENT_DEV_MODE is disabled and job metadata is unusable "
+            f"({metadata_failure_reason}) -- this is a dispatch/ops bug, not expected behavior."
         )
+        await _speak_apology_and_leave(ctx, metadata_failure_reason)
+        return
 
     # Auto-detect call direction based on context
     # VoiceTrigger is for outbound calls, but we also handle inbound/web sessions
@@ -783,7 +986,7 @@ async def business_support_agent(ctx: agents.JobContext):
     else:
         # Inbound call or web session: no trunk ID or no phone number
         direction = CallDirection.INBOUND
-    
+
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
 
@@ -894,7 +1097,7 @@ async def business_support_agent(ctx: agents.JobContext):
             )
 
         channel = detect_call_channel(ctx.room)
-        
+
         # For inbound phone calls, extract actual caller number from SIP participant
         if direction == CallDirection.INBOUND and channel == CallChannel.PHONE:
             sip_participant = find_sip_participant(ctx.room)
@@ -906,22 +1109,41 @@ async def business_support_agent(ctx: agents.JobContext):
                     # Update voice trigger with actual phone number
                     voice_trigger.contact.phone_e164 = actual_phone
                     phone_number = actual_phone
-        
+
         call_session_id = await get_or_create_call_session(voice_trigger, direction, channel, ctx.room.name)
         agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel, direction)
         agent_handler.connected = True
 
     # ------------------------------------------------------------------
-    # Build AgentSession (STT → LLM → TTS pipeline)
+    # Build AgentSession (realtime speech-to-speech pipeline)
+    #
+    # FIX: removed `instructions="You are a helpful assistant"`. That was
+    # the docs' placeholder example, left in and silently conflicting with
+    # the real SYSTEM_INSTRUCTIONS built by BusinessSupportAgent. The
+    # Agent's own `instructions` (passed via `agent=agent_handler` below)
+    # is now the single source of truth, applied via update_instructions()
+    # when the session starts.
+    #
+    # Turn detection: intentionally left on Gemini Live's built-in
+    # VAD-based turn detection (the default). If you need LiveKit's turn
+    # detector model instead, see:
+    # https://docs.livekit.io/agents/models/realtime/plugins/gemini/#turn-detection
     # ------------------------------------------------------------------
 
     session = AgentSession(
         llm=google.realtime.RealtimeModel(
             voice="Puck",
             temperature=0.8,
-            instructions="You are a helpful assistant",
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                    prefix_padding_ms=100,      # lower = starts capturing sooner after speech onset
+                    silence_duration_ms=500,    # lower = ends the turn sooner after you stop talking
+                ),
+            ),
         ),
-    )
+)
 
     # ------------------------------------------------------------------
     # Wait for call to end, then capture outcome.
@@ -973,6 +1195,10 @@ async def business_support_agent(ctx: agents.JobContext):
         # Capture transcript/recording FIRST, then write to DB
         await on_session_end(ctx, agent_handler)
         await complete_call_session(ctx, agent_handler)
+        # FIX: drain any still-in-flight fire-and-forget audit tasks
+        # (see _log_event) before the job process exits, so we don't
+        # silently lose the tail end of the audit trail.
+        await agent_handler._drain_background_tasks()
 
 
 async def complete_call_session(

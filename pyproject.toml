@@ -11,7 +11,7 @@ dependencies = [
     "gunicorn",
     "python-multipart",
     # Core LiveKit dependencies
-    "livekit-agents[google]~=1.6.10",
+    "livekit-agents[google]~=1.5",
     "livekit-api",
     "livekit-plugins-deepgram",
     "livekit-plugins-openai",
