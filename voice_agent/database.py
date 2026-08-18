@@ -28,6 +28,7 @@ _AsyncSessionLocal = None
 
 def get_async_database_url() -> str:
     url = os.environ.get("DATABASE_URL")
+    print("URL:", url)
 
     if not url:
         raise RuntimeError("DATABASE_URL is not configured")

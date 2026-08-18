@@ -38,7 +38,7 @@ from fastapi.staticfiles import StaticFiles
 import os
 
 from voice_agent.settings import get_settings
-from voice_agent.database import async_engine, init_async_database
+from voice_agent.database import _async_engine, init_async_database
 from app.api.routers import calls, logs, dnc, knowledge_base, system, consultations
 
 # Configure logging
@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # Shutdown
     logger.info("Shutting down Voice Agent API...")
     try:
-        await async_engine.dispose()
+        await _async_engine.dispose()
         logger.info("Database connections closed")
     except Exception as e:
         logger.error(f"Error during shutdown: {e}")
@@ -106,9 +106,9 @@ app.add_middleware(
 
 
 # Mount static files
-static_dir = os.path.join(os.path.dirname(__file__), "..", "static")
-if os.path.exists(static_dir):
-    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+# static_dir = os.path.join(os.path.dirname(__file__), "..", "static")
+# if os.path.exists(static_dir):
+#     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 # Custom exception handlers
 @app.exception_handler(Exception)
@@ -159,23 +159,23 @@ app.include_router(
 )
 
 
-@app.get("/", tags=["health"])
-async def root():
-    """Root endpoint - Serve the frontend application."""
-    index_file = os.path.join(static_dir, "index.html")
-    if os.path.exists(index_file):
-        return FileResponse(index_file)
+# @app.get("/", tags=["health"])
+# async def root():
+#     """Root endpoint - Serve the frontend application."""
+#     index_file = os.path.join(static_dir, "index.html")
+#     if os.path.exists(index_file):
+#         return FileResponse(index_file)
     
-    # Fallback to API info if frontend not built
-    settings = get_settings()
-    return {
-        "name": "Voice Agent Management API",
-        "version": "2.0.0",
-        "environment": settings.ENVIRONMENT,
-        "docs_url": "/docs",
-        "health_url": "/health",
-        "frontend": "Not built - please ensure static/index.html exists"
-    }
+#     # Fallback to API info if frontend not built
+#     settings = get_settings()
+#     return {
+#         "name": "Voice Agent Management API",
+#         "version": "2.0.0",
+#         "environment": settings.ENVIRONMENT,
+#         "docs_url": "/docs",
+#         "health_url": "/health",
+#         "frontend": "Not built - please ensure static/index.html exists"
+#     }
 
 
 @app.get("/health", tags=["health"])

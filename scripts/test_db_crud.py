@@ -4,6 +4,14 @@ Database CRUD Test Script (Async Repository Pattern)
 Tests all async repository operations to validate models and catch SQL errors.
 """
 
+import sys
+pkg = "/home/ubuntu/work/voice-calling-agent/voice_agent"
+if pkg not in sys.path:
+    sys.path.append(pkg)
+
+from dotenv import load_dotenv
+load_dotenv()
+
 import asyncio
 import logging
 from datetime import datetime, timezone

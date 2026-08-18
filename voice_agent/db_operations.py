@@ -2,6 +2,8 @@
 Database Operations for Voice Agent
 Stateless repository pattern with async operations
 """
+from dotenv import load_dotenv
+load_dotenv()
 
 import hashlib
 import logging
