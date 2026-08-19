@@ -76,9 +76,8 @@ from livekit.agents import (
     Agent,
     RunContext,
     JobProcess,
+    RoomInputOptions,
 )
-
-from google.genai import types
 from livekit.plugins import google
 from livekit.agents.beta.tools import EndCallTool
 
@@ -115,6 +114,10 @@ OUTBOUND_RING_TIMEOUT_SECONDS = settings.OUTBOUND_RING_TIMEOUT_SECONDS
 # Fabricating a fake test call (test phone number, test metadata) is useful
 # in local/dev consoles but dangerous in production -- it must be explicitly
 # opted into rather than silently triggered whenever metadata parsing fails.
+# FIX: no longer used to fabricate fake call data -- see the "Parse voice
+# trigger" section in the entrypoint for why. Kept here only in case
+# settings.VOICE_AGENT_DEV_MODE is referenced elsewhere in your deployment;
+# it no longer affects how this file handles missing/empty job metadata.
 DEV_FALLBACK_ENABLED = settings.VOICE_AGENT_DEV_MODE
 
 # Bound on any single DB call issued mid-conversation, so a DB blip degrades
@@ -317,7 +320,12 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
                 "I'm your automated business support assistant. How can I help you today?"
             )
 
-        await self.session.generate_reply(instructions=greeting)
+        # FIX: allow_interruptions=False so nothing -- including buffered
+        # pre-connect audio (ambient noise picked up before the session
+        # formally started) -- can preempt or race with the greeting. See
+        # the room_input_options change in session.start() below, which
+        # stops that noise from being buffered in the first place.
+        await self.session.generate_reply(instructions=greeting, allow_interruptions=False)
 
     # ------------------------------------------------------------------
     # Shared logging helper
@@ -359,7 +367,7 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         except Exception:
             logger.exception(f"Failed to log audit event {event_type} for {self.call_session_id}")
 
-    async def _drain_background_tasks(self, timeout: float = 10.0) -> None:
+    async def _drain_background_tasks(self, timeout: float = 3.0) -> None:
         """Wait for in-flight audit-log tasks to finish before the job exits."""
         if not self._background_tasks:
             return
@@ -377,6 +385,40 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         can decide how to respond instead of hanging indefinitely.
         """
         return await asyncio.wait_for(coro, timeout=timeout)
+
+    def _resolve_phone_number(self, provided: str) -> tuple[Optional[str], Optional[str]]:
+        """
+        FIX: this is the hard guarantee that phone-channel callers are never
+        asked for a number we already have. Previously this only lived in
+        SYSTEM_INSTRUCTIONS as a natural-language instruction ("use phone
+        number from call metadata"), which depends on the model reliably
+        following it every single time -- not a real guarantee, especially
+        given the realtime model's demonstrated flakiness elsewhere in this
+        conversation. This makes it structural instead: if the model didn't
+        supply a number (or this is a phone-channel call), we fill it in
+        from the call's own known number before ever touching the DB.
+
+        Returns (formatted_phone, error_message). If formatted_phone is
+        None, error_message explains what to say to the caller.
+        """
+        candidate = (provided or "").strip()
+
+        if not candidate and self.channel == CallChannel.PHONE and self.voice_trigger.contact.phone_e164:
+            # Phone channel (inbound or outbound) always has a known caller
+            # number -- use it automatically, don't make the caller repeat
+            # something we already have.
+            candidate = self.voice_trigger.contact.phone_e164
+
+        if not candidate:
+            # Web session with no number on file and the model didn't
+            # collect one either -- this is the one legitimate case where
+            # asking is correct.
+            return None, "I'll need your phone number to look that up -- could you share it?"
+
+        try:
+            return format_phone_number(candidate), None
+        except ValueError as e:
+            return None, f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
 
     # ------------------------------------------------------------------
     # Tools
@@ -535,22 +577,26 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         )
 
     @agents.function_tool(
-        description="Schedule a new consultation for the user. Collects phone number, topic, date, time, duration, and notes. Always checks availability before booking. All times are in UTC."
+        description=(
+            "Schedule a new consultation for the user. Collects topic, date, time, duration, and notes. "
+            "Always checks availability before booking. All times are in UTC. "
+            "Leave phone_number empty for phone-channel calls -- the caller's number is already known "
+            "and will be filled in automatically. Only ask the caller for their phone number on web sessions."
+        )
     )
     async def schedule_consultation(
             self,
-            phone_number: str,
             topic: str,
             consultation_date: str,
             start_time: str,
             duration_minutes: int,
+            phone_number: str = "",
             notes: str = "",
         ) -> str:
         """Schedule a consultation after checking availability."""
-        try:
-            formatted_phone = format_phone_number(phone_number)
-        except ValueError as e:
-            return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
+        formatted_phone, error = self._resolve_phone_number(phone_number)
+        if error:
+            return error
 
         return await consultation_tools.schedule_consultation(
             phone_number=formatted_phone,
@@ -599,17 +645,20 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         )
 
     @agents.function_tool(
-        description="Get the user's upcoming consultations by phone number. Returns a list of scheduled consultations."
+        description=(
+            "Get the user's upcoming consultations. Returns a list of scheduled consultations. "
+            "Leave phone_number empty for phone-channel calls -- the caller's number is already known "
+            "and will be filled in automatically. Only ask the caller for their phone number on web sessions."
+        )
     )
     async def get_consultations(
             self,
-            phone_number: str,
+            phone_number: str = "",
         ) -> str:
         """Get consultations for a phone number."""
-        try:
-            formatted_phone = format_phone_number(phone_number)
-        except ValueError as e:
-            return f"I had trouble with the phone number format: {e}. Please provide a valid phone number."
+        formatted_phone, error = self._resolve_phone_number(phone_number)
+        if error:
+            return error
 
         return await consultation_tools.get_consultations(phone_number=formatted_phone)
 
@@ -678,7 +727,17 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 # Agent Server Setup
 # ============================================================
 
-server = agents.AgentServer()
+server = agents.AgentServer(
+    # FIX: don't leave this to the CPU-based auto-default, which can land on
+    # a very small number (as low as 1) on a small/CPU-limited Cloud
+    # instance -- exactly the situation where "process exits, no replacement
+    # ready yet" causes a dispatch to silently find nothing available.
+    # Start at 2 and raise it (watch your instance's CPU/memory headroom --
+    # each idle process holds a live realtime-model connection) if your
+    # traffic still outpaces this. This can't be tuned via load_fnc/
+    # load_threshold on LiveKit Cloud, so this is the lever you actually have.
+    num_idle_processes=2,
+)
 
 # FIX: removed the Silero VAD prewarm. The Gemini Live realtime model used
 # by this agent (google.realtime.RealtimeModel) does its own built-in
@@ -727,6 +786,38 @@ async def on_session_end(ctx: agents.JobContext, agent_handler: BusinessSupportA
 
     except Exception as e:
         logger.error(f"Error capturing session report: {e}", exc_info=True)
+
+
+async def _wait_for_remote_participant(room: rtc.Room, timeout: float = 2.0) -> None:
+    """
+    FIX: give a just-joined participant (e.g. the SIP participant on an
+    inbound call) a brief window to fully register in the room before we
+    ask detect_call_channel() to classify the call. Inbound SIP dispatch is
+    supposed to have the SIP participant in the room before the agent job
+    starts, but as job start-up has gotten faster (fewer cold-start delays
+    from num_idle_processes/prewarm changes), a race where we check the
+    room before that participant's join has fully propagated becomes more
+    likely -- and detect_call_channel() quietly defaults to CallChannel.WEB
+    when it finds no participant to classify.
+    """
+    if room.remote_participants:
+        return
+
+    event = asyncio.Event()
+
+    def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        event.set()
+
+    room.on("participant_connected", _on_participant_connected)
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"No remote participant joined room {room.name} within {timeout}s "
+            f"before channel detection -- channel classification may default incorrectly."
+        )
+    finally:
+        room.off("participant_connected", _on_participant_connected)
 
 
 async def _cleanup_room(ctx: agents.JobContext) -> None:
@@ -932,38 +1023,58 @@ async def business_support_agent(ctx: agents.JobContext):
 
     # ------------------------------------------------------------------
     # Parse voice trigger
+    #
+    # FIX: previously, ANY job with empty ctx.job.metadata -- including
+    # real inbound phone calls and real web widget sessions -- was routed
+    # through a "dev-mode test fallback" that fabricated a "Test User"
+    # contact and context={"test": True}. That's wrong: a real inbound SIP
+    # call or a real web visitor is a genuine call regardless of whether
+    # dispatch metadata happens to be attached to it. Inbound/web calls are
+    # validated by the room's actual participant (a SIP trunk join, or a
+    # real WebRTC participant) -- not by job metadata -- so missing
+    # metadata for them is normal and does NOT mean the call is fake.
+    #
+    # The only case that still needs special handling is metadata that is
+    # PRESENT but malformed/unparseable. That's a genuine ops/dispatch bug
+    # (e.g. a corrupted outbound-dial request), and we still can't safely
+    # guess what it meant, so that path still speaks an apology and
+    # disconnects rather than silently fabricating something.
     # ------------------------------------------------------------------
     voice_trigger: Optional[VoiceTrigger] = None
     metadata_failure_reason: Optional[str] = None
-    try:
-        metadata = ctx.job.metadata
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata) if metadata.strip() else {}
 
-        if not metadata:
-            if not DEV_FALLBACK_ENABLED:
-                metadata_failure_reason = "empty_metadata_in_production"
+    raw_metadata = ctx.job.metadata
+    if isinstance(raw_metadata, str) and raw_metadata.strip():
+        try:
+            raw_metadata = json.loads(raw_metadata)
+        except Exception as e:
+            logger.critical(f"Job metadata is present but not valid JSON: {e} -- treating as a dispatch/ops bug.")
+            metadata_failure_reason = f"invalid_json: {e}"
+            raw_metadata = None
+    elif isinstance(raw_metadata, str):
+        raw_metadata = {}
+    elif raw_metadata is None:
+        raw_metadata = {}
+
+    if metadata_failure_reason is None:
+        try:
+            if raw_metadata:
+                voice_trigger = VoiceTrigger(**raw_metadata)
             else:
-                logger.warning("No job metadata provided -- using dev-mode test fallback")
-                metadata = {
-                    "contact": ContactInfo(phone_e164=None, name="Test User").model_dump(),
-                    "context": {"test": True},
-                }
-
-        if metadata_failure_reason is None:
-            voice_trigger = VoiceTrigger(**metadata)
+                # No dispatch metadata -- normal for inbound phone/web
+                # calls. This is a REAL call with unknown extra context,
+                # not a test. Channel, direction, and the caller's actual
+                # phone number (for SIP calls) are all resolved below from
+                # the live room/participant, independent of this metadata.
+                logger.info("No job metadata provided -- proceeding as a real call with unknown context.")
+                voice_trigger = VoiceTrigger(
+                    contact=ContactInfo(phone_e164=None, name=None),
+                    context={},
+                )
             logger.info(f"Processing voice trigger: {voice_trigger.voice_trigger_id}")
-
-    except Exception as e:
-        logger.error(f"Failed to parse voice trigger: {e}", exc_info=True)
-        if not DEV_FALLBACK_ENABLED:
+        except Exception as e:
+            logger.error(f"Failed to parse job metadata into VoiceTrigger: {e}", exc_info=True)
             metadata_failure_reason = f"parse_error: {e}"
-        else:
-            logger.warning("Falling back to dev-mode test data after metadata parse failure")
-            voice_trigger = VoiceTrigger(
-                contact=ContactInfo(phone_e164=None, name="Test User"),
-                context={"test": True},
-            )
 
     if metadata_failure_reason is not None:
         # FIX: this used to `return` here with the room never joined --
@@ -972,8 +1083,7 @@ async def business_support_agent(ctx: agents.JobContext):
         # this shows up in monitoring instead of blending into "normal"
         # no-answer calls.
         logger.critical(
-            f"VOICE_AGENT_DEV_MODE is disabled and job metadata is unusable "
-            f"({metadata_failure_reason}) -- this is a dispatch/ops bug, not expected behavior."
+            f"Job metadata is unusable ({metadata_failure_reason}) -- this is a dispatch/ops bug, not expected behavior."
         )
         await _speak_apology_and_leave(ctx, metadata_failure_reason)
         return
@@ -1096,19 +1206,39 @@ async def business_support_agent(ctx: agents.JobContext):
                 f"Phone number provided ({phone_number}) but no SIP trunk ID - skipping outbound dial"
             )
 
+        # FIX: see _wait_for_remote_participant() docstring -- avoids
+        # classifying the channel before the SIP participant has actually
+        # joined, which would silently default it to WEB.
+        await _wait_for_remote_participant(ctx.room)
         channel = detect_call_channel(ctx.room)
 
         # For inbound phone calls, extract actual caller number from SIP participant
         if direction == CallDirection.INBOUND and channel == CallChannel.PHONE:
             sip_participant = find_sip_participant(ctx.room)
             if sip_participant and hasattr(sip_participant, 'attributes'):
-                # Try to get phone number from SIP participant attributes
-                actual_phone = sip_participant.attributes.get('phone') or sip_participant.attributes.get('phoneNumber')
+                # FIX: LiveKit SIP participant attributes are namespaced
+                # under "sip." -- e.g. sip.phoneNumber, sip.trunkID,
+                # sip.trunkPhoneNumber. 'phone' and 'phoneNumber' (no
+                # prefix) are not real keys, so this always silently
+                # returned None. participant.identity is also set to the
+                # caller's number by LiveKit's SIP integration and kept
+                # here as a second fallback in case the attribute is ever
+                # missing (e.g. some trunk/provider configs).
+                actual_phone = (
+                    sip_participant.attributes.get('sip.phoneNumber')
+                    or getattr(sip_participant, 'identity', None)
+                )
                 if actual_phone:
                     logger.info(f"Extracted actual caller phone from SIP participant: {actual_phone}")
                     # Update voice trigger with actual phone number
                     voice_trigger.contact.phone_e164 = actual_phone
                     phone_number = actual_phone
+                else:
+                    logger.warning(
+                        f"SIP participant found for inbound call but no phone number could be "
+                        f"extracted (checked sip.phoneNumber and identity). Attributes: "
+                        f"{dict(sip_participant.attributes) if sip_participant.attributes else {}}"
+                    )
 
         call_session_id = await get_or_create_call_session(voice_trigger, direction, channel, ctx.room.name)
         agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel, direction)
@@ -1134,16 +1264,8 @@ async def business_support_agent(ctx: agents.JobContext):
         llm=google.realtime.RealtimeModel(
             voice="Puck",
             temperature=0.8,
-            realtime_input_config=types.RealtimeInputConfig(
-                automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                    prefix_padding_ms=100,      # lower = starts capturing sooner after speech onset
-                    silence_duration_ms=500,    # lower = ends the turn sooner after you stop talking
-                ),
-            ),
         ),
-)
+    )
 
     # ------------------------------------------------------------------
     # Wait for call to end, then capture outcome.
@@ -1170,6 +1292,16 @@ async def business_support_agent(ctx: agents.JobContext):
     await session.start(
         room=ctx.room,
         agent=agent_handler,
+        # FIX: pre_connect_audio defaults to True (LiveKit buffers up to
+        # pre_connect_audio_timeout=3s of audio captured before the session
+        # formally starts, then feeds it in once it does). Combined with the
+        # DB-write latency before on_enter() fires, this was very likely
+        # letting ambient mic noise get fed to Gemini as a phantom first
+        # turn, racing with -- or preempting -- the greeting. Disabling it
+        # means any audio the caller/visitor produces before the session is
+        # fully live is simply not captured, which is the right trade-off
+        # here since the agent always speaks first.
+        room_input_options=RoomInputOptions(pre_connect_audio=False),
     )
 
     # Register session close listener after session.start() so the object exists
@@ -1208,6 +1340,17 @@ async def complete_call_session(
     Persist the final call outcome to the database.
     Called from the finally block (normal endings) or directly for pre-session
     SIP failures where no transcript exists yet.
+
+    FIX: this DB write used to be unbounded. It runs inside the job's shutdown
+    path, and the framework only gives a job process
+    `shutdown_process_timeout` (10s by default) to exit cleanly before it's
+    force-killed and its slot reclaimed for the idle pool. An unbounded write
+    here -- against a DB engine configured with pool_timeout=30s /
+    command_timeout=30s -- can easily blow through that 10s budget on its
+    own, which delays the idle pool from replenishing and can make the very
+    next dispatch (e.g. the next widget click) find no available process.
+    Bounding it here means worst case you lose this one completion record
+    (logged loudly) instead of stalling the process pool.
     """
     try:
         if not agent_handler.call_session_id:
@@ -1220,37 +1363,45 @@ async def complete_call_session(
 
         outcome = agent_handler.generate_voice_outcome()
 
-        async with get_async_db_session() as db:
-            await CallSessionRepo.complete_call(
-                session=db,
-                voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
-                transcript=agent_handler.transcript,
-                recording_url=agent_handler.recording_url,
-                duration_seconds=agent_handler.calculate_duration(),
-                was_transferred=agent_handler.was_transferred,
-                escalation_required=agent_handler.escalation_required,
-                notes=f"Call ended. connected={agent_handler.connected}, channel={agent_handler.channel.value}",
-                final_status=final_status,
-            )
+        async def _persist():
+            async with get_async_db_session() as db:
+                await CallSessionRepo.complete_call(
+                    session=db,
+                    voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
+                    transcript=agent_handler.transcript,
+                    recording_url=agent_handler.recording_url,
+                    duration_seconds=agent_handler.calculate_duration(),
+                    was_transferred=agent_handler.was_transferred,
+                    escalation_required=agent_handler.escalation_required,
+                    notes=f"Call ended. connected={agent_handler.connected}, channel={agent_handler.channel.value}",
+                    final_status=final_status,
+                )
 
-            await AuditLogRepo.log_audit_event(
-                session=db,
-                event_type="CALL_COMPLETED",
-                voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
-                call_session_id=agent_handler.call_session_id,
-                details={
-                    "final_status": final_status.value,
-                    "channel": agent_handler.channel.value,
-                    "duration_seconds": agent_handler.calculate_duration(),
-                    "connected": agent_handler.connected,
-                    "was_transferred": agent_handler.was_transferred,
-                    "escalation_required": agent_handler.escalation_required,
-                    "transcript_length": len(agent_handler.transcript) if agent_handler.transcript else 0,
-                },
-            )
+                await AuditLogRepo.log_audit_event(
+                    session=db,
+                    event_type="CALL_COMPLETED",
+                    voice_trigger_id=agent_handler.voice_trigger.voice_trigger_id,
+                    call_session_id=agent_handler.call_session_id,
+                    details={
+                        "final_status": final_status.value,
+                        "channel": agent_handler.channel.value,
+                        "duration_seconds": agent_handler.calculate_duration(),
+                        "connected": agent_handler.connected,
+                        "was_transferred": agent_handler.was_transferred,
+                        "escalation_required": agent_handler.escalation_required,
+                        "transcript_length": len(agent_handler.transcript) if agent_handler.transcript else 0,
+                    },
+                )
 
+        await asyncio.wait_for(_persist(), timeout=DB_CALL_TIMEOUT_SECONDS)
         logger.info(f"Call completed and persisted: {outcome.model_dump()}")
 
+    except asyncio.TimeoutError:
+        logger.critical(
+            f"complete_call_session timed out after {DB_CALL_TIMEOUT_SECONDS}s for "
+            f"{agent_handler.call_session_id} -- final call record may be missing/stale. "
+            f"This also risks delaying the process pool's shutdown/replenish cycle."
+        )
     except Exception as e:
         logger.error(f"Error completing call session: {e}", exc_info=True)
 
