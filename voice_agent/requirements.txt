@@ -1,5 +1,10 @@
 # Business Support Voice Agent Requirements
 
+fastapi
+uvicorn[standard]
+gunicorn
+python-multipart
+
 # Core LiveKit dependencies
 livekit-agents~=1.6.10
 livekit-api
@@ -7,31 +12,41 @@ livekit-plugins-deepgram
 livekit-plugins-openai
 livekit-plugins-cartesia
 livekit-plugins-silero
-livekit-agents[google]~=1.5
 livekit-plugins-turn-detector>=1.6.10
+
+# AWS / Amazon Nova Sonic
+boto3
+livekit-plugins-aws[realtime]==1.6.10
+aws-sdk-bedrock-runtime==0.7.0
+
+# General dependencies
+pytz
+idna
+charset-normalizer
+certifi
+urllib3
+pytest
 
 # Database dependencies
 psycopg2-binary
 asyncpg
+alembic
 sqlalchemy
-
-# Redis for kill switch and caching
 redis
 
-# RAG / Vector Store dependencies
-langchain-core>=0.3.0,<0.4.0
-langchain-google-genai>=2.0.0,<3.0.0
-langchain-text-splitters>=0.3.0,<0.4.0
-langchain-community>=0.3.0,<0.4.0
-langchain-pinecone>=0.2.0,<0.3.0
+# RAG / LangChain
+langchain-aws
+langchain-text-splitters
+langchain-community
+langchain-pinecone
+pypdf
 pinecone>=5.0,<6.0
 
-# Document processing
-pypdf
-
-# Utility dependencies
+# Utilities
 python-dotenv
 pydantic
-pydantic-settings
-pytz
+requests
+python-dateutil
 
+# LiveKit plugins
+livekit-plugins-ai-coustics~=0.3.0

@@ -10,37 +10,51 @@ dependencies = [
     "uvicorn[standard]",
     "gunicorn",
     "python-multipart",
+
     # Core LiveKit dependencies
-    "livekit-agents[google]~=1.5",
+    "livekit-agents~=1.6.10",
     "livekit-api",
     "livekit-plugins-deepgram",
     "livekit-plugins-openai",
     "livekit-plugins-cartesia",
     "livekit-plugins-silero",
     "livekit-plugins-turn-detector>=1.6.10",
-    "google-genai",
+
+    # AWS / Amazon Nova Sonic
+    "boto3",
+    "livekit-plugins-aws[realtime]==1.6.10",
+    "aws-sdk-bedrock-runtime==0.7.0",
+
+    # General dependencies
     "pytz",
     "idna",
     "charset-normalizer",
     "certifi",
     "urllib3",
     "pytest",
+
     # Database dependencies
     "psycopg2-binary",
     "asyncpg",
     "alembic",
     "sqlalchemy",
     "redis",
-    "langchain-google-genai",
+
+    # RAG / LangChain
+    "langchain-aws",
     "langchain-text-splitters",
     "langchain-community",
     "langchain-pinecone",
     "pypdf",
+    "pinecone>=5.0,<6.0",
+
+    # Utilities
     "python-dotenv",
     "pydantic",
     "requests",
     "python-dateutil",
-    "pinecone>=5.0,<6.0",
+
+    # LiveKit plugins
     "livekit-plugins-ai-coustics~=0.3.0",
 ]
 

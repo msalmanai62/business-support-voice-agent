@@ -1,6 +1,6 @@
 """
 RAG (Retrieval Augmented Generation) functionality
-Document ingestion and knowledge base querying using Pinecone
+Document ingestion and knowledge base querying using Pinecone and Amazon Bedrock embeddings
 All I/O bound blocking calls are run in thread pools using asyncio.to_thread to keep the event loop responsive.
 """
 
@@ -10,7 +10,7 @@ import logging
 from typing import Optional, List, Dict, Any
 from pathlib import Path
 
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_aws import BedrockEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_core.documents import Document
@@ -32,7 +32,9 @@ PINECONE_API_KEY = settings.PINECONE_API_KEY
 PINECONE_INDEX_NAME = settings.PINECONE_INDEX_NAME
 PINECONE_CLOUD = settings.PINECONE_CLOUD
 PINECONE_REGION = settings.PINECONE_REGION
-GOOGLE_API_KEY = settings.GOOGLE_API_KEY
+AWS_ACCESS_KEY_ID = settings.AWS_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY = settings.AWS_SECRET_ACCESS_KEY
+AWS_REGION = settings.AWS_REGION
 
 
 def get_pinecone_client() -> Pinecone:
@@ -44,7 +46,7 @@ def get_pinecone_client() -> Pinecone:
 
 async def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
     """Ensure the Pinecone index exists with correct dimension (async/non-blocking)"""
-    target_dimension = 3072  # Gemini embedding-001 full dimension
+    target_dimension = 1024  # Amazon Titan Embeddings dimension
     
     try:
         index_info = await asyncio.to_thread(pc.describe_index, index_name)
@@ -53,7 +55,7 @@ async def ensure_index_exists(pc: Pinecone, index_name: str) -> None:
         if current_dimension != target_dimension:
             logger.warning(
                 f"Index '{index_name}' has dimension {current_dimension}, "
-                f"but need {target_dimension} for Gemini embeddings. "
+                f"but need {target_dimension} for Amazon Titan embeddings. "
                 f"Deleting and recreating index..."
             )
             await asyncio.to_thread(pc.delete_index, index_name)
@@ -94,10 +96,9 @@ async def get_vector_store() -> PineconeVectorStore:
     await ensure_index_exists(pc, PINECONE_INDEX_NAME)
     
     index = pc.Index(PINECONE_INDEX_NAME)
-    embeddings = GoogleGenerativeAIEmbeddings(
-        google_api_key=GOOGLE_API_KEY,
-        model="models/gemini-embedding-001",
-        task_type="SEMANTIC_SIMILARITY"
+    embeddings = BedrockEmbeddings(
+        region_name=AWS_REGION,
+        model_id="amazon.titan-embed-text-v2:0"
     )
     
     vector_store = PineconeVectorStore(
@@ -393,7 +394,7 @@ if __name__ == "__main__":
         
         results = await query_knowledge_base(
             query=query,
-            source_tag='codingtron'
+            source_tag=None,
         )
         
         print(f"\nFound {len(results)} results:")

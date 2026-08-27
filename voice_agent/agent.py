@@ -17,15 +17,13 @@ CHANGELOG (fix pass) -- see inline "FIX:" comments for details at each site
 2. Audit logging (`_log_event`) is now fire-and-forget with a bounded
    timeout, tracked in a task set and drained before the job exits, so a
    slow/contended DB can no longer stall a live turn.
-3. Removed the unused Silero VAD prewarm -- the Gemini Live realtime model
+3. Removed the unused Silero VAD prewarm -- the Amazon Nova Sonic realtime model
    does its own built-in VAD/turn-detection, so this was pure CPU/RAM
    overhead on every warm process for zero benefit (see docs: realtime
    models overview -> "Turn detection and VAD").
 4. Removed the hardcoded `instructions="You are a helpful assistant"` on
    RealtimeModel -- it was silently conflicting with the real
-   SYSTEM_INSTRUCTIONS built by the Agent, and would be a much bigger
-   problem on Gemini 3.1 models, which ignore update_instructions()
-   entirely.
+   SYSTEM_INSTRUCTIONS built by the Agent.
 5. Fixed the "searches first, then says let me search" ordering bug.
    Manually calling generate_reply() from inside a function_tool races
    against the realtime model's own in-flight turn and is not a reliable
@@ -78,7 +76,7 @@ from livekit.agents import (
     JobProcess,
     RoomInputOptions,
 )
-from livekit.plugins import google
+from livekit.plugins import aws
 from livekit.agents.beta.tools import EndCallTool
 
 from models import (
@@ -139,10 +137,10 @@ CORE CAPABILITIES:
 5. End the call appropriately (use the end_call tool)
 
 CONVERSATION GUIDELINES:
-- Always greet the customer warmly and introduce yourself and the company
+- Always greet the customer warmly and introduce yourself and the company in concise way
 - Listen carefully to understand the customer's needs
 - If you don't know something, use the knowledge base tool to find answers
-- Be concise but thorough in your responses
+- Be concise in your responses. Prefer short response unless details asked
 - If the customer asks to speak to a human, use transfer_call immediately -- it will
   either connect them (phone calls) or tell you it isn't possible (web sessions), and
   you should relay whatever it returns to the customer
@@ -739,8 +737,8 @@ server = agents.AgentServer(
     num_idle_processes=2,
 )
 
-# FIX: removed the Silero VAD prewarm. The Gemini Live realtime model used
-# by this agent (google.realtime.RealtimeModel) does its own built-in
+# FIX: removed the Silero VAD prewarm. The Amazon Nova Sonic realtime model used
+# by this agent (aws.realtime.RealtimeModel) does its own built-in
 # VAD-based turn detection -- this agent never passed `vad=` to
 # AgentSession, so the prewarmed Silero instance was dead weight: extra
 # CPU/RAM spent on every warm process for zero benefit, which -- on a
@@ -748,9 +746,8 @@ server = agents.AgentServer(
 # and can indirectly hurt effective call concurrency.
 #
 # If you later switch to a cascaded STT-LLM-TTS pipeline, or explicitly
-# want to override Gemini's built-in turn detection with LiveKit's own
-# turn detector model, reintroduce prewarm here. See:
-# https://docs.livekit.io/agents/models/realtime/plugins/gemini/#turn-detection
+# want to override Nova Sonic's built-in turn detection with LiveKit's own
+# turn detector model, reintroduce prewarm here.
 
 
 async def on_session_end(ctx: agents.JobContext, agent_handler: BusinessSupportAgent) -> None:
@@ -976,7 +973,11 @@ async def _speak_apology_and_leave(ctx: agents.JobContext, reason: str) -> None:
                 await self.session.generate_reply()
 
         session = AgentSession(
-            llm=google.realtime.RealtimeModel(voice="Puck"),
+            llm=aws.realtime.RealtimeModel.with_nova_sonic_2(
+                voice="tiffany",
+                turn_detection="MEDIUM",
+                temperature=0.4,
+            ),
         )
         await session.start(room=ctx.room, agent=_ApologyAgent())
         await asyncio.sleep(6)  # give the apology time to play before teardown
@@ -1254,16 +1255,16 @@ async def business_support_agent(ctx: agents.JobContext):
     # is now the single source of truth, applied via update_instructions()
     # when the session starts.
     #
-    # Turn detection: intentionally left on Gemini Live's built-in
-    # VAD-based turn detection (the default). If you need LiveKit's turn
-    # detector model instead, see:
-    # https://docs.livekit.io/agents/models/realtime/plugins/gemini/#turn-detection
+    # Turn detection: using Amazon Nova Sonic's built-in VAD-based turn
+    # detection with MEDIUM sensitivity (balanced turn-taking).
+    # For turn detection options, see:
+    # https://docs.livekit.io/agents/models/realtime/plugins/nova-sonic/#turn-detection-sensitivity
     # ------------------------------------------------------------------
 
     session = AgentSession(
-        llm=google.realtime.RealtimeModel(
-            voice="Puck",
-            temperature=0.8,
+        llm=aws.realtime.RealtimeModel.with_nova_sonic_2(
+            voice="tiffany",
+            turn_detection="MEDIUM",
         ),
     )
 
@@ -1296,7 +1297,7 @@ async def business_support_agent(ctx: agents.JobContext):
         # pre_connect_audio_timeout=3s of audio captured before the session
         # formally starts, then feeds it in once it does). Combined with the
         # DB-write latency before on_enter() fires, this was very likely
-        # letting ambient mic noise get fed to Gemini as a phantom first
+        # letting ambient mic noise get fed to the model as a phantom first
         # turn, racing with -- or preempting -- the greeting. Disabling it
         # means any audio the caller/visitor produces before the session is
         # fully live is simply not captured, which is the right trade-off

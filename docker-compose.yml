@@ -113,6 +113,7 @@ services:
       DEFAULT_MAX_ATTEMPTS: ${DEFAULT_MAX_ATTEMPTS}
       DEFAULT_RETRY_INTERVAL_MINUTES: ${DEFAULT_RETRY_INTERVAL_MINUTES}
       DEFAULT_TIMEBOX_HOURS: ${DEFAULT_TIMEBOX_HOURS}
+      AWS_REGION: ${AWS_REGION:-eu-north-1}
     depends_on:
       db:
         condition: service_healthy

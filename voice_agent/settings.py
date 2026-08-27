@@ -43,7 +43,11 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     CARTESIA_API_KEY: str = ""
     DEEPGRAM_API_KEY: str = ""
-    GOOGLE_API_KEY: str = ""
+    
+    # AWS Configuration
+    AWS_ACCESS_KEY_ID: str = ""
+    AWS_SECRET_ACCESS_KEY: str = ""
+    AWS_REGION: str = "us-east-1"
     
     # Pinecone (RAG)
     PINECONE_API_KEY: str = ""
@@ -55,7 +59,7 @@ class Settings(BaseSettings):
     RAG_CHUNK_SIZE: int = 1000
     RAG_CHUNK_OVERLAP: int = 200
     RAG_MIN_SCORE: float = 0.4
-    RAG_TOP_K: int = 3
+    RAG_TOP_K: int = 5
     
     # Telephony
     TRANSFER_PHONE_NUMBER: Optional[str] = None
