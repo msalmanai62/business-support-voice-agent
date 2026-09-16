@@ -6,50 +6,10 @@ Supports both telephony (inbound/outbound SIP) and web/browser (WebRTC) sessions
 through the same entrypoint. The call channel (phone vs. web) is detected at
 runtime from the LiveKit room's participant kind rather than trusted from
 dispatch metadata, since metadata can be missing or wrong.
-
-============================================================================
-CHANGELOG (fix pass) -- see inline "FIX:" comments for details at each site
-============================================================================
-1. No more silent, unconnected exits. `check_kill_switch()` is now wrapped
-   in try/except (a Redis blip must not kill the whole job), and a metadata
-   parse failure in production now connects to the room and speaks a short
-   apology instead of leaving the caller in dead air.
-2. Audit logging (`_log_event`) is now fire-and-forget with a bounded
-   timeout, tracked in a task set and drained before the job exits, so a
-   slow/contended DB can no longer stall a live turn.
-3. Removed the unused Silero VAD prewarm -- the Amazon Nova Sonic realtime model
-   does its own built-in VAD/turn-detection, so this was pure CPU/RAM
-   overhead on every warm process for zero benefit (see docs: realtime
-   models overview -> "Turn detection and VAD").
-4. Removed the hardcoded `instructions="You are a helpful assistant"` on
-   RealtimeModel -- it was silently conflicting with the real
-   SYSTEM_INSTRUCTIONS built by the Agent.
-5. Fixed the "searches first, then says let me search" ordering bug.
-   Manually calling generate_reply() from inside a function_tool races
-   against the realtime model's own in-flight turn and is not a reliable
-   scripting mechanism for speech-to-speech models. The acknowledgment is
-   now part of the model's own instructed behavior (Option 1 from the
-   review), so it happens *before* the model decides to call the tool, in
-   the same turn, with no manual injection.
-6. `add_to_dnc`'s DB write is now timeout-bounded so a stuck DB can't hang
-   a live call indefinitely; it fails loudly to the caller instead of
-   hanging silently.
-
-NOT fixable in this file (deployment-level, see chat writeup):
-- "Only one call at a time" is almost certainly a LiveKit Cloud agent
-  deployment scaling/CPU-allocation setting, not an entrypoint bug.
-- Whether kill-switch-on should also speak a fallback message (vs. staying
-  silent by design) is a policy decision -- left as an explicit TODO below.
 """
 
 # ============================================================
 # Monkeypatch aiohttp.ClientSession to remove 'proxy' parameter
-# from __init__ because livekit-agents passes it but standard
-# aiohttp does not accept it in the constructor.
-#
-# TODO(tech-debt): this is a version-fragile hack tied to a specific
-# livekit-agents/aiohttp pairing. Track the upstream fix and remove once
-# livekit-agents stops passing `proxy` (or aiohttp accepts it again).
 # ============================================================
 import aiohttp
 _original_client_session_init = aiohttp.ClientSession.__init__
@@ -65,7 +25,8 @@ import asyncio
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+import pytz
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 from uuid import UUID
 from livekit import api, agents, rtc
@@ -102,24 +63,8 @@ LIVEKIT_URL = settings.LIVEKIT_URL
 LIVEKIT_API_KEY = settings.LIVEKIT_API_KEY
 LIVEKIT_API_SECRET = settings.LIVEKIT_API_SECRET
 TRANSFER_NUMBER = settings.TRANSFER_PHONE_NUMBER
-
-# How long to wait for an outbound call to be answered before giving up and
-# marking it NO_ANSWER. `wait_until_answered=True` on the SIP participant
-# create call blocks on the LiveKit SIP service's own semantics, but we still
-# want a client-side safety net in case the far end / provider never resolves.
 OUTBOUND_RING_TIMEOUT_SECONDS = settings.OUTBOUND_RING_TIMEOUT_SECONDS
-
-# Fabricating a fake test call (test phone number, test metadata) is useful
-# in local/dev consoles but dangerous in production -- it must be explicitly
-# opted into rather than silently triggered whenever metadata parsing fails.
-# FIX: no longer used to fabricate fake call data -- see the "Parse voice
-# trigger" section in the entrypoint for why. Kept here only in case
-# settings.VOICE_AGENT_DEV_MODE is referenced elsewhere in your deployment;
-# it no longer affects how this file handles missing/empty job metadata.
 DEV_FALLBACK_ENABLED = settings.VOICE_AGENT_DEV_MODE
-
-# Bound on any single DB call issued mid-conversation, so a DB blip degrades
-# gracefully instead of hanging a live call's event loop indefinitely.
 DB_CALL_TIMEOUT_SECONDS = 8.0
 
 
@@ -213,10 +158,6 @@ class BusinessSupportAgent(Agent):
         self.transcript: str = ""
         self.recording_url: Optional[str] = None
         self.call_start_time: Optional[datetime] = None
-
-        # FIX: background audit-log tasks are tracked here so they (a) aren't
-        # garbage-collected mid-flight and (b) can be drained/awaited before
-        # the job process exits, without blocking the live conversation.
         self._background_tasks: set[asyncio.Task] = set()
 
         end_call_tool = EndCallTool(
@@ -235,7 +176,33 @@ class BusinessSupportAgent(Agent):
 
     def _build_instructions(self) -> str:
         context = self.voice_trigger.context
-        return SYSTEM_INSTRUCTIONS + f"""
+        tz_str = settings.BUSINESS_TIMEZONE
+        try:
+            _tz = pytz.timezone(tz_str)
+        except pytz.UnknownTimeZoneError:
+            logger.warning(f"Unknown BUSINESS_TIMEZONE '{tz_str}' in settings — falling back to UTC for instructions.")
+            _tz = pytz.utc
+            tz_str = "UTC"
+        now_biz = datetime.now(timezone.utc).astimezone(_tz)
+        tomorrow = (now_biz.date() + timedelta(days=1)).strftime("%A, %B %d, %Y")
+        next_week_start = (now_biz.date() + timedelta(days=7 - now_biz.weekday())).strftime("%A, %B %d, %Y")
+        current_datetime_context = f"""
+
+CURRENT DATE AND TIME ({tz_str} — use this for ALL date/time reasoning):
+- Current Date: {now_biz.strftime("%A, %B %d, %Y")}
+- Current Time: {now_biz.strftime("%H:%M")} {tz_str}
+- Current Year: {now_biz.year}
+- Business Timezone: {tz_str}
+
+DATE HANDLING RULES (CRITICAL):
+- When a customer says a date WITHOUT a year (e.g. "December 15th", "the 5th of next month"), ALWAYS assume the current year ({now_biz.year}) unless that date has already passed, in which case use {now_biz.year + 1}.
+- When a customer says "tomorrow", that is {tomorrow}.
+- When a customer says "next week", start from the week beginning {next_week_start}.
+- NEVER book a consultation in the past. If a computed date is before today ({now_biz.strftime("%Y-%m-%d")}), advance it to next year.
+- Always pass dates to tools in strict ISO format: YYYY-MM-DD (e.g. {now_biz.strftime("%Y-%m-%d")}).
+- All times discussed with the customer are in {tz_str}. Do NOT ask for timezone — it is fixed.
+"""
+        return SYSTEM_INSTRUCTIONS + current_datetime_context + f"""
 
 CALL CONTEXT:
 - Call Direction: {self.direction.value}
@@ -250,6 +217,7 @@ ORGANIZATION CONTEXT:
 - Company: {settings.ORG_NAME}
 - Specialization: {settings.ORG_DESCRIPTION}
 - Callback Number: {settings.CALLBACK_NUMBER or 'Not configured'}
+- Business Timezone: {tz_str}
 - Additional Context: {json.dumps(context, indent=2)}
 
 AVAILABLE TOOLS:
@@ -271,7 +239,7 @@ CONSULTATION SCHEDULING:
 - Ask questions one at a time, naturally
 - Duration options: 15 minutes, 30 minutes, 1 hour
 - Business hours: 9:00 AM - 5:00 PM (configurable)
-- All times are in UTC - do not ask for timezone
+- All times are in {tz_str} - do not ask for timezone, it is fixed
 - Always check availability before booking
 - If unavailable, offer 3 nearest alternative slots
 - Confirm details before booking
@@ -318,11 +286,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
                 "I'm your automated business support assistant. How can I help you today?"
             )
 
-        # FIX: allow_interruptions=False so nothing -- including buffered
-        # pre-connect audio (ambient noise picked up before the session
-        # formally started) -- can preempt or race with the greeting. See
-        # the room_input_options change in session.start() below, which
-        # stops that noise from being buffered in the first place.
         await self.session.generate_reply(instructions=greeting, allow_interruptions=False)
 
     # ------------------------------------------------------------------
@@ -332,14 +295,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
     def _log_event(self, event_type: str, details: Optional[dict] = None) -> None:
         """
         Schedule a structured audit event for this call as a background task.
-
-        FIX: this used to be `await`ed inline on every tool call and
-        lifecycle hook. On a contended/slow DB, that stalled the live
-        conversation's event loop -- the agent would appear to "go silent"
-        mid-call. Audit logging is important but not caller-facing, so it's
-        now fire-and-forget with a bounded timeout. Tasks are tracked in
-        `self._background_tasks` so they survive until they complete (or
-        time out) and can be drained before the job process exits.
         """
         task = asyncio.create_task(self._write_audit_event(event_type, details or {}))
         self._background_tasks.add(task)
@@ -379,38 +334,18 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         """
         Run a DB coroutine with a bounded timeout for calls that ARE
         caller-facing (e.g. add_to_dnc, where the caller is waiting on
-        confirmation). Raises asyncio.TimeoutError on timeout so the caller
-        can decide how to respond instead of hanging indefinitely.
+        confirmation).
         """
         return await asyncio.wait_for(coro, timeout=timeout)
 
     def _resolve_phone_number(self, provided: str) -> tuple[Optional[str], Optional[str]]:
-        """
-        FIX: this is the hard guarantee that phone-channel callers are never
-        asked for a number we already have. Previously this only lived in
-        SYSTEM_INSTRUCTIONS as a natural-language instruction ("use phone
-        number from call metadata"), which depends on the model reliably
-        following it every single time -- not a real guarantee, especially
-        given the realtime model's demonstrated flakiness elsewhere in this
-        conversation. This makes it structural instead: if the model didn't
-        supply a number (or this is a phone-channel call), we fill it in
-        from the call's own known number before ever touching the DB.
-
-        Returns (formatted_phone, error_message). If formatted_phone is
-        None, error_message explains what to say to the caller.
-        """
         candidate = (provided or "").strip()
 
         if not candidate and self.channel == CallChannel.PHONE and self.voice_trigger.contact.phone_e164:
-            # Phone channel (inbound or outbound) always has a known caller
-            # number -- use it automatically, don't make the caller repeat
-            # something we already have.
             candidate = self.voice_trigger.contact.phone_e164
 
         if not candidate:
-            # Web session with no number on file and the model didn't
-            # collect one either -- this is the one legitimate case where
-            # asking is correct.
+            # Web session with no number
             return None, "I'll need your phone number to look that up -- could you share it?"
 
         try:
@@ -443,18 +378,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             source_tag: Optional filter by document type (e.g. 'support_docs', 'faq').
         """
         logger.info(f"RAG query from call {self.call_session_id}: {query}")
-
-        # FIX: removed the manual `await self.session.generate_reply(...)`
-        # acknowledgment call that used to live here. With a realtime
-        # (speech-to-speech) model, injecting a second generate_reply()
-        # call while the model is already mid-turn (deciding to call this
-        # very tool) races against the model's own turn and produced the
-        # "searches first, then says let me search" bug. The acknowledgment
-        # is now handled by the model itself, driven by the
-        # "TOOL-CALL SPEAKING ORDER" instruction in SYSTEM_INSTRUCTIONS and
-        # by this tool's own description, so it happens before the tool
-        # call as part of a single natural turn -- no manual injection,
-        # no race.
 
         from rag_query import rag_query_tool
         result = await rag_query_tool(
@@ -503,18 +426,13 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             transfer_message=transfer_message,
         )
 
-        # The channel is only truly known once we've inspected live room
-        # participants -- refresh our record of it from the outcome.
         self.channel = outcome.channel
 
         if outcome.success:
             self.was_transferred = True
             self._log_event("TRANSFER_SUCCEEDED", {"reason": reason})
             return "Transfer successful. The caller has been connected to a human representative."
-
-        # Any failure -- whether because live transfer isn't possible on web,
-        # or because a real telephony transfer attempt failed -- means a human
-        # still needs to follow up on this conversation.
+        
         self.escalation_required = True
         self._log_event(
             "TRANSFER_FAILED",
@@ -537,10 +455,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             # Web sessions have no phone number to suppress.
             self._log_event("DNC_ADD_SKIPPED", {"reason": "no_phone_number_on_web_session"})
             return "There's no phone number attached to this session, so there's nothing to add to the Do Not Call list."
-
-        # FIX: this write is caller-facing (the customer is waiting for
-        # confirmation), so unlike audit logging it stays awaited -- but
-        # it's now bounded so a stuck DB can't hang the call indefinitely.
         try:
             async def _write():
                 async with get_async_db_session() as db:
@@ -577,7 +491,8 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
     @agents.function_tool(
         description=(
             "Schedule a new consultation for the user. Collects topic, date, time, duration, and notes. "
-            "Always checks availability before booking. All times are in UTC. "
+            "Always checks availability before booking. All times are in the business timezone configured "
+            "for this organization (shown in the call context as BUSINESS_TIMEZONE). "
             "Leave phone_number empty for phone-channel calls -- the caller's number is already known "
             "and will be filled in automatically. Only ask the caller for their phone number on web sessions."
         )
@@ -602,12 +517,14 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             consultation_date=consultation_date,
             start_time=start_time,
             duration_minutes=duration_minutes,
-            timezone="UTC",
             notes=notes,
         )
 
     @agents.function_tool(
-        description="Check if a specific time slot is available for booking. Returns whether the slot is available and the reason if not. All times are in UTC."
+        description=(
+            "Check if a specific time slot is available for booking. Returns whether the slot is available "
+            "and the reason if not. All times are in the business timezone configured for this organization."
+        )
     )
     async def check_availability(
             self,
@@ -620,11 +537,13 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             consultation_date=consultation_date,
             start_time=start_time,
             duration_minutes=duration_minutes,
-            timezone="UTC",
         )
 
     @agents.function_tool(
-        description="Find the nearest available time slots around a preferred date and time. Returns a list of available alternatives. All times are in UTC."
+        description=(
+            "Find the nearest available time slots around a preferred date and time. Returns a list of "
+            "available alternatives. All times are in the business timezone configured for this organization."
+        )
     )
     async def find_available_slots(
             self,
@@ -638,7 +557,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             requested_date=requested_date,
             requested_time=requested_time,
             duration_minutes=duration_minutes,
-            timezone="UTC",
             num_slots=num_slots,
         )
 
@@ -661,7 +579,10 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
         return await consultation_tools.get_consultations(phone_number=formatted_phone)
 
     @agents.function_tool(
-        description="Update an existing consultation (reschedule or change details). Requires the consultation ID and the fields to update. All times are in UTC."
+        description=(
+            "Update an existing consultation (reschedule or change details). Requires the consultation ID "
+            "and the fields to update. All times are in the business timezone configured for this organization."
+        )
     )
     async def update_consultation(
             self,
@@ -680,7 +601,6 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
             new_duration=new_duration,
             new_topic=new_topic,
             new_notes=new_notes,
-            timezone="UTC",
         )
 
     @agents.function_tool(
@@ -726,29 +646,8 @@ TRANSFER NUMBER: {TRANSFER_NUMBER or 'Not configured'}
 # ============================================================
 
 server = agents.AgentServer(
-    # FIX: don't leave this to the CPU-based auto-default, which can land on
-    # a very small number (as low as 1) on a small/CPU-limited Cloud
-    # instance -- exactly the situation where "process exits, no replacement
-    # ready yet" causes a dispatch to silently find nothing available.
-    # Start at 2 and raise it (watch your instance's CPU/memory headroom --
-    # each idle process holds a live realtime-model connection) if your
-    # traffic still outpaces this. This can't be tuned via load_fnc/
-    # load_threshold on LiveKit Cloud, so this is the lever you actually have.
     num_idle_processes=2,
 )
-
-# FIX: removed the Silero VAD prewarm. The Amazon Nova Sonic realtime model used
-# by this agent (aws.realtime.RealtimeModel) does its own built-in
-# VAD-based turn detection -- this agent never passed `vad=` to
-# AgentSession, so the prewarmed Silero instance was dead weight: extra
-# CPU/RAM spent on every warm process for zero benefit, which -- on a
-# CPU-limited container -- reduces how many processes you can keep warm
-# and can indirectly hurt effective call concurrency.
-#
-# If you later switch to a cascaded STT-LLM-TTS pipeline, or explicitly
-# want to override Nova Sonic's built-in turn detection with LiveKit's own
-# turn detector model, reintroduce prewarm here.
-
 
 async def on_session_end(ctx: agents.JobContext, agent_handler: BusinessSupportAgent) -> None:
     """Capture transcript and recording path from the session report after the call ends."""
@@ -786,17 +685,7 @@ async def on_session_end(ctx: agents.JobContext, agent_handler: BusinessSupportA
 
 
 async def _wait_for_remote_participant(room: rtc.Room, timeout: float = 2.0) -> None:
-    """
-    FIX: give a just-joined participant (e.g. the SIP participant on an
-    inbound call) a brief window to fully register in the room before we
-    ask detect_call_channel() to classify the call. Inbound SIP dispatch is
-    supposed to have the SIP participant in the room before the agent job
-    starts, but as job start-up has gotten faster (fewer cold-start delays
-    from num_idle_processes/prewarm changes), a race where we check the
-    room before that participant's join has fully propagated becomes more
-    likely -- and detect_call_channel() quietly defaults to CallChannel.WEB
-    when it finds no participant to classify.
-    """
+
     if room.remote_participants:
         return
 
@@ -888,15 +777,6 @@ async def get_or_create_call_session(
 
 
 async def _check_and_log_dnc(voice_trigger: VoiceTrigger, phone_number: str) -> bool:
-    """
-    Check the DNC list for an outbound number and always leave an audit trail,
-    regardless of outcome. Returns True if the call should be blocked.
-
-    Fails CLOSED: if the DNC check itself errors out (DB blip, etc.), the call
-    is treated as blocked rather than risking dialing a number we couldn't
-    verify. That trade-off (availability vs. compliance risk) is deliberate --
-    flip it if your policy differs.
-    """
     try:
         async with get_async_db_session() as db:
             is_on_dnc = await DNCRepo.is_phone_on_dnc_list(db, phone_number)
@@ -944,16 +824,6 @@ async def _persist_dnc_blocked_call(voice_trigger: VoiceTrigger, direction: Call
 
 
 async def _speak_apology_and_leave(ctx: agents.JobContext, reason: str) -> None:
-    """
-    FIX: connect to the room and speak a brief, honest apology before
-    disconnecting, instead of silently returning without ever joining.
-
-    This is used ONLY for genuine ops/bug conditions (e.g. unparseable
-    dispatch metadata in production) -- NOT for the kill switch, which is
-    an intentional, explicit "do not run the AI" signal (see TODO below).
-    Speaking here does not fabricate any call/business data; it's a static,
-    hardcoded message plus a minimal one-off realtime session.
-    """
     logger.critical(f"Connecting only to apologize and disconnect -- reason: {reason}")
     try:
         await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
@@ -992,21 +862,6 @@ async def business_support_agent(ctx: agents.JobContext):
     """Main entrypoint for the Business Support voice agent (telephony + web)."""
     logger.info("Business Support Voice Agent starting...")
 
-    # ------------------------------------------------------------------
-    # Kill-switch check
-    #
-    # FIX: previously an unhandled exception here (e.g. a Redis timeout or
-    # connection blip) would crash the whole job with no room connection at
-    # all -- the caller just heard silence. That is a very plausible cause
-    # of "responds sometimes and not other times" if it's intermittent.
-    #
-    # POLICY TODO: on a Redis error we currently fail OPEN (treat as
-    # kill-switch-off, i.e. let the agent run) so infra flakiness doesn't
-    # take down the whole voice line. If your kill switch exists for a
-    # safety/compliance reason where any doubt must block the agent, flip
-    # this to fail CLOSED instead (mirroring the DNC-check pattern below) --
-    # that's a business decision, not a technical one.
-    # ------------------------------------------------------------------
     try:
         kill_switch_on = await check_kill_switch()
     except Exception:
@@ -1014,33 +869,9 @@ async def business_support_agent(ctx: agents.JobContext):
         kill_switch_on = False
 
     if kill_switch_on:
-        # Intentional shutoff: by design, we do not connect or speak here.
-        # If you want callers to hear something instead of silence when the
-        # kill switch is on, that's a deliberate product decision -- wire a
-        # static "the assistant is temporarily unavailable" message through
-        # _speak_apology_and_leave(ctx, "kill_switch") here.
         logger.warning("Kill switch is ON - agent disabled")
         return
 
-    # ------------------------------------------------------------------
-    # Parse voice trigger
-    #
-    # FIX: previously, ANY job with empty ctx.job.metadata -- including
-    # real inbound phone calls and real web widget sessions -- was routed
-    # through a "dev-mode test fallback" that fabricated a "Test User"
-    # contact and context={"test": True}. That's wrong: a real inbound SIP
-    # call or a real web visitor is a genuine call regardless of whether
-    # dispatch metadata happens to be attached to it. Inbound/web calls are
-    # validated by the room's actual participant (a SIP trunk join, or a
-    # real WebRTC participant) -- not by job metadata -- so missing
-    # metadata for them is normal and does NOT mean the call is fake.
-    #
-    # The only case that still needs special handling is metadata that is
-    # PRESENT but malformed/unparseable. That's a genuine ops/dispatch bug
-    # (e.g. a corrupted outbound-dial request), and we still can't safely
-    # guess what it meant, so that path still speaks an apology and
-    # disconnects rather than silently fabricating something.
-    # ------------------------------------------------------------------
     voice_trigger: Optional[VoiceTrigger] = None
     metadata_failure_reason: Optional[str] = None
 
@@ -1062,11 +893,6 @@ async def business_support_agent(ctx: agents.JobContext):
             if raw_metadata:
                 voice_trigger = VoiceTrigger(**raw_metadata)
             else:
-                # No dispatch metadata -- normal for inbound phone/web
-                # calls. This is a REAL call with unknown extra context,
-                # not a test. Channel, direction, and the caller's actual
-                # phone number (for SIP calls) are all resolved below from
-                # the live room/participant, independent of this metadata.
                 logger.info("No job metadata provided -- proceeding as a real call with unknown context.")
                 voice_trigger = VoiceTrigger(
                     contact=ContactInfo(phone_e164=None, name=None),
@@ -1078,19 +904,12 @@ async def business_support_agent(ctx: agents.JobContext):
             metadata_failure_reason = f"parse_error: {e}"
 
     if metadata_failure_reason is not None:
-        # FIX: this used to `return` here with the room never joined --
-        # dead air for the caller and no trace of why. Now we connect just
-        # long enough to say something honest, and leave a loud log line so
-        # this shows up in monitoring instead of blending into "normal"
-        # no-answer calls.
         logger.critical(
             f"Job metadata is unusable ({metadata_failure_reason}) -- this is a dispatch/ops bug, not expected behavior."
         )
         await _speak_apology_and_leave(ctx, metadata_failure_reason)
         return
 
-    # Auto-detect call direction based on context
-    # VoiceTrigger is for outbound calls, but we also handle inbound/web sessions
     if voice_trigger.sip_trunk_id and voice_trigger.contact.phone_e164:
         # Outbound call: has trunk ID and phone number (from VoiceTrigger)
         direction = CallDirection.OUTBOUND
@@ -1101,9 +920,6 @@ async def business_support_agent(ctx: agents.JobContext):
     phone_number = voice_trigger.contact.phone_e164
     sip_trunk_id = voice_trigger.sip_trunk_id
 
-    # ------------------------------------------------------------------
-    # DNC check (outbound telephony only) -- always logged, fails closed.
-    # ------------------------------------------------------------------
     if direction == CallDirection.OUTBOUND and phone_number:
         is_blocked = await _check_and_log_dnc(voice_trigger, phone_number)
         if is_blocked:
@@ -1111,16 +927,6 @@ async def business_support_agent(ctx: agents.JobContext):
             await _persist_dnc_blocked_call(voice_trigger, direction, ctx.room.name)
             return
 
-    # ------------------------------------------------------------------
-    # Connect / dial, then resolve the call session + channel.
-    #
-    # Outbound telephony: channel is known up-front (PHONE), so the call
-    # session is created *before* dialing, and the outbound dial itself is
-    # wrapped with a ring timeout as a safety net.
-    #
-    # Inbound telephony and web sessions: channel can only be determined by
-    # inspecting the room's participants, which requires connecting first.
-    # ------------------------------------------------------------------
     agent_handler: Optional[BusinessSupportAgent] = None
 
     if direction == CallDirection.OUTBOUND and sip_trunk_id:
@@ -1198,8 +1004,7 @@ async def business_support_agent(ctx: agents.JobContext):
             return
 
     else:
-        # Inbound telephony, inbound/outbound web session, or outbound
-        # without a configured SIP trunk (dev/console mode).
+
         await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
 
         if direction == CallDirection.OUTBOUND and not sip_trunk_id:
@@ -1207,9 +1012,6 @@ async def business_support_agent(ctx: agents.JobContext):
                 f"Phone number provided ({phone_number}) but no SIP trunk ID - skipping outbound dial"
             )
 
-        # FIX: see _wait_for_remote_participant() docstring -- avoids
-        # classifying the channel before the SIP participant has actually
-        # joined, which would silently default it to WEB.
         await _wait_for_remote_participant(ctx.room)
         channel = detect_call_channel(ctx.room)
 
@@ -1217,14 +1019,7 @@ async def business_support_agent(ctx: agents.JobContext):
         if direction == CallDirection.INBOUND and channel == CallChannel.PHONE:
             sip_participant = find_sip_participant(ctx.room)
             if sip_participant and hasattr(sip_participant, 'attributes'):
-                # FIX: LiveKit SIP participant attributes are namespaced
-                # under "sip." -- e.g. sip.phoneNumber, sip.trunkID,
-                # sip.trunkPhoneNumber. 'phone' and 'phoneNumber' (no
-                # prefix) are not real keys, so this always silently
-                # returned None. participant.identity is also set to the
-                # caller's number by LiveKit's SIP integration and kept
-                # here as a second fallback in case the attribute is ever
-                # missing (e.g. some trunk/provider configs).
+            
                 actual_phone = (
                     sip_participant.attributes.get('sip.phoneNumber')
                     or getattr(sip_participant, 'identity', None)
@@ -1245,22 +1040,6 @@ async def business_support_agent(ctx: agents.JobContext):
         agent_handler = BusinessSupportAgent(voice_trigger, call_session_id, channel, direction)
         agent_handler.connected = True
 
-    # ------------------------------------------------------------------
-    # Build AgentSession (realtime speech-to-speech pipeline)
-    #
-    # FIX: removed `instructions="You are a helpful assistant"`. That was
-    # the docs' placeholder example, left in and silently conflicting with
-    # the real SYSTEM_INSTRUCTIONS built by BusinessSupportAgent. The
-    # Agent's own `instructions` (passed via `agent=agent_handler` below)
-    # is now the single source of truth, applied via update_instructions()
-    # when the session starts.
-    #
-    # Turn detection: using Amazon Nova Sonic's built-in VAD-based turn
-    # detection with MEDIUM sensitivity (balanced turn-taking).
-    # For turn detection options, see:
-    # https://docs.livekit.io/agents/models/realtime/plugins/nova-sonic/#turn-detection-sensitivity
-    # ------------------------------------------------------------------
-
     session = AgentSession(
         llm=aws.realtime.RealtimeModel.with_nova_sonic_2(
             voice="tiffany",
@@ -1268,20 +1047,6 @@ async def business_support_agent(ctx: agents.JobContext):
         ),
     )
 
-    # ------------------------------------------------------------------
-    # Wait for call to end, then capture outcome.
-    #
-    # Two signals can indicate the call is over:
-    #   1. ctx.room "disconnected" — fires when the room is deleted (EndCallTool
-    #      with delete_room=True) or the SIP participant hangs up naturally.
-    #   2. session "close"         — fires when the AgentSession itself closes.
-    #      In practice the session closes ~7s before room deletion propagates,
-    #      so waiting only on "disconnected" caused the 15s force-kill timeout
-    #      and the DB writes never executed.
-    #
-    # asyncio.wait(FIRST_COMPLETED) unblocks on whichever arrives first.
-    # try/finally guarantees cleanup runs even on CancelledError (force-kill).
-    # ------------------------------------------------------------------
     room_disconnected = asyncio.Event()
     session_closed = asyncio.Event()
 
@@ -1293,15 +1058,6 @@ async def business_support_agent(ctx: agents.JobContext):
     await session.start(
         room=ctx.room,
         agent=agent_handler,
-        # FIX: pre_connect_audio defaults to True (LiveKit buffers up to
-        # pre_connect_audio_timeout=3s of audio captured before the session
-        # formally starts, then feeds it in once it does). Combined with the
-        # DB-write latency before on_enter() fires, this was very likely
-        # letting ambient mic noise get fed to the model as a phantom first
-        # turn, racing with -- or preempting -- the greeting. Disabling it
-        # means any audio the caller/visitor produces before the session is
-        # fully live is simply not captured, which is the right trade-off
-        # here since the agent always speaks first.
         room_input_options=RoomInputOptions(pre_connect_audio=False),
     )
 
@@ -1328,9 +1084,6 @@ async def business_support_agent(ctx: agents.JobContext):
         # Capture transcript/recording FIRST, then write to DB
         await on_session_end(ctx, agent_handler)
         await complete_call_session(ctx, agent_handler)
-        # FIX: drain any still-in-flight fire-and-forget audit tasks
-        # (see _log_event) before the job process exits, so we don't
-        # silently lose the tail end of the audit trail.
         await agent_handler._drain_background_tasks()
 
 
@@ -1341,25 +1094,11 @@ async def complete_call_session(
     Persist the final call outcome to the database.
     Called from the finally block (normal endings) or directly for pre-session
     SIP failures where no transcript exists yet.
-
-    FIX: this DB write used to be unbounded. It runs inside the job's shutdown
-    path, and the framework only gives a job process
-    `shutdown_process_timeout` (10s by default) to exit cleanly before it's
-    force-killed and its slot reclaimed for the idle pool. An unbounded write
-    here -- against a DB engine configured with pool_timeout=30s /
-    command_timeout=30s -- can easily blow through that 10s budget on its
-    own, which delays the idle pool from replenishing and can make the very
-    next dispatch (e.g. the next widget click) find no available process.
-    Bounding it here means worst case you lose this one completion record
-    (logged loudly) instead of stalling the process pool.
     """
     try:
         if not agent_handler.call_session_id:
             logger.warning("No call session ID, skipping completion")
             return
-
-        # Generic fallback outcome; complete_call() preserves a more specific
-        # terminal status (e.g. NO_ANSWER, DNC_BLOCKED) if one was already set.
         final_status = CallStatus.COMPLETED if agent_handler.connected else CallStatus.FAILED
 
         outcome = agent_handler.generate_voice_outcome()

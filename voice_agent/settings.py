@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     # Agent Configuration
     OUTBOUND_RING_TIMEOUT_SECONDS: int = 30
     VOICE_AGENT_DEV_MODE: bool = True
+
+    # Timezone used for all consultation scheduling, availability checking,
+    # and date/time reasoning.  Must be a valid IANA tz name (e.g.
+    # "America/New_York", "Europe/London", "Asia/Karachi").
+    # Defaults to "UTC" when the env var is not set.
+    BUSINESS_TIMEZONE: str = "UTC"
     
     # Retry Policy Defaults
     DEFAULT_MAX_ATTEMPTS: int = 3

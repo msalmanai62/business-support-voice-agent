@@ -209,12 +209,11 @@ class ConsultationRepo:
         # Get day of week (0=Monday, 6=Sunday)
         day_of_week = consultation_date.weekday()
         
-        # Get business hours for this day
+        # Get business hours for this day (no timezone filter — one row per day_of_week)
         result = await session.execute(
             select(BusinessHours).where(
                 and_(
                     BusinessHours.day_of_week == day_of_week,
-                    BusinessHours.timezone == timezone_str,
                     BusinessHours.is_available == True
                 )
             )
@@ -363,13 +362,10 @@ class ConsultationRepo:
         session: AsyncSession,
         timezone_str: str,
     ) -> Dict[int, BusinessHours]:
-        """Get business hours as a map of day_of_week -> BusinessHours."""
+        """Get business hours as a map of day_of_week -> BusinessHours (no timezone filter)."""
         result = await session.execute(
             select(BusinessHours).where(
-                and_(
-                    BusinessHours.timezone == timezone_str,
-                    BusinessHours.is_available == True
-                )
+                BusinessHours.is_available == True
             )
         )
         return {bh.day_of_week: bh for bh in result.scalars().all()}

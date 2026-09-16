@@ -4,15 +4,89 @@ These are standalone functions that can be registered as agent tools.
 """
 
 import logging
-from datetime import datetime, time, date, timedelta
+import pytz
+from datetime import datetime, time, date, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from database import get_async_db_session
 from consultation_db import ConsultationRepo
 from models import ConsultationStatus
 from phone_utils import format_phone_number
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+def _get_business_tz() -> str:
+    """Return the configured IANA business timezone string (e.g. 'America/New_York')."""
+    return get_settings().BUSINESS_TIMEZONE
+
+
+def _today_in_business_tz() -> date:
+    """
+    Return today's date in the configured business timezone.
+
+    Using the business timezone (rather than the server's local clock or bare
+    UTC) means "today" is always correct from the business's perspective —
+    e.g. after midnight UTC but before midnight in New York, UTC would give
+    tomorrow's date while the business is still on today's date.
+    """
+    tz_str = _get_business_tz()
+    try:
+        tz = pytz.timezone(tz_str)
+    except pytz.UnknownTimeZoneError:
+        logger.warning(
+            f"Unknown BUSINESS_TIMEZONE '{tz_str}', falling back to UTC for today's date."
+        )
+        tz = pytz.utc
+    return datetime.now(tz).date()
+
+
+def resolve_consultation_date(date_str: str) -> date:
+    """
+    Parse a date string and guarantee it uses the correct year.
+
+    The LLM sometimes omits the year (or uses a stale training-data year
+    such as 2024) when a caller says something like "December 15th" or
+    "next Monday" without specifying a year.  This helper:
+
+    1. Parses the ISO date string normally (raises ValueError on bad format).
+    2. If the parsed year is not the current calendar year in the business
+       timezone, replaces it with the current year.
+    3. If after the year correction the date is still in the past (e.g. the
+       caller said "January 5th" in August, meaning next year's January),
+       advances the date by one year so we never book into the past.
+
+    All comparisons are made against today's date in the configured
+    BUSINESS_TIMEZONE so the behaviour is correct from the business's
+    perspective regardless of the server's physical location.
+    """
+    parsed = date.fromisoformat(date_str)
+    today = _today_in_business_tz()
+
+    # Replace year with current year if the model used a wrong/stale year
+    if parsed.year != today.year:
+        original_year = parsed.year
+        try:
+            parsed = parsed.replace(year=today.year)
+        except ValueError:
+            # Edge case: Feb 29 in a non-leap current year → use Mar 1
+            parsed = parsed.replace(year=today.year, day=28) + timedelta(days=1)
+        logger.debug(
+            f"resolve_consultation_date: year corrected from {original_year} "
+            f"to {today.year} → {parsed}"
+        )
+
+    # If the corrected date is in the past, push it to next year
+    if parsed < today:
+        try:
+            parsed = parsed.replace(year=today.year + 1)
+        except ValueError:
+            # Feb 29 in a non-leap next year
+            parsed = parsed.replace(year=today.year + 1, day=28) + timedelta(days=1)
+        logger.debug(f"resolve_consultation_date: date was in the past, advanced to {parsed}")
+
+    return parsed
 
 
 async def schedule_consultation(
@@ -21,7 +95,6 @@ async def schedule_consultation(
     consultation_date: str,
     start_time: str,
     duration_minutes: int,
-    timezone: str = "UTC",
     notes: str = "",
 ) -> str:
     """
@@ -33,15 +106,16 @@ async def schedule_consultation(
         consultation_date: Date of consultation in ISO format (YYYY-MM-DD)
         start_time: Start time in HH:MM format (24-hour)
         duration_minutes: Duration in minutes (15, 30, or 60)
-        timezone: Timezone (e.g., America/New_York)
         notes: Optional notes for the consultation
     """
+    tz_str = _get_business_tz()
     try:
         # Format phone number to E.164
         formatted_phone = format_phone_number(phone_number)
         
-        # Parse date and time
-        consultation_date_parsed = date.fromisoformat(consultation_date)
+        # Parse date and time — resolve_consultation_date corrects stale/missing years
+        # (e.g. model uses 2024 or omits year) and ensures we never book in the past.
+        consultation_date_parsed = resolve_consultation_date(consultation_date)
         start_time_parsed = time.fromisoformat(start_time)
         
         # Calculate end time
@@ -57,7 +131,7 @@ async def schedule_consultation(
                 consultation_date=consultation_date_parsed,
                 start_time=start_time_parsed,
                 end_time=end_time,
-                timezone_str=timezone,
+                timezone_str=tz_str,
             )
             
             if not is_available:
@@ -72,15 +146,20 @@ async def schedule_consultation(
                 start_time=start_time_parsed,
                 end_time=end_time,
                 duration_minutes=duration_minutes,
-                timezone_str=timezone,
+                timezone_str=tz_str,
                 notes=notes,
             )
             
-            return f"Great! I've scheduled your consultation. Your consultation ID is {consultation.consultation_id}. You have a {duration_minutes}-minute consultation about {topic} on {consultation_date} at {start_time} ({timezone})."
+            return (
+                f"Great! I've scheduled your consultation. Your consultation ID is "
+                f"{consultation.consultation_id}. You have a {duration_minutes}-minute "
+                f"consultation about {topic} on {consultation_date_parsed} at {start_time} "
+                f"({tz_str})."
+            )
     
     except ValueError as e:
         logger.error(f"Error parsing date/time: {e}")
-        return f"I had trouble understanding the date or time format. Could you please provide the date as YYYY-MM-DD and time as HH:MM?"
+        return "I had trouble understanding the date or time format. Could you please provide the date as YYYY-MM-DD and time as HH:MM?"
     except Exception as e:
         logger.error(f"Error scheduling consultation: {e}", exc_info=True)
         return "I'm sorry, I encountered an error while scheduling your consultation. Please try again."
@@ -90,7 +169,6 @@ async def check_availability(
     consultation_date: str,
     start_time: str,
     duration_minutes: int,
-    timezone: str = "UTC",
 ) -> str:
     """
     Check availability for a specific time slot.
@@ -99,10 +177,11 @@ async def check_availability(
         consultation_date: Date to check in ISO format (YYYY-MM-DD)
         start_time: Start time in HH:MM format (24-hour)
         duration_minutes: Duration in minutes (15, 30, or 60)
-        timezone: Timezone (e.g., America/New_York)
     """
+    tz_str = _get_business_tz()
     try:
-        consultation_date_parsed = date.fromisoformat(consultation_date)
+        # resolve_consultation_date corrects stale/missing years and past dates
+        consultation_date_parsed = resolve_consultation_date(consultation_date)
         start_time_parsed = time.fromisoformat(start_time)
         end_time = (datetime.combine(datetime.min, start_time_parsed) + 
                     timedelta(minutes=duration_minutes)).time()
@@ -113,11 +192,11 @@ async def check_availability(
                 consultation_date=consultation_date_parsed,
                 start_time=start_time_parsed,
                 end_time=end_time,
-                timezone_str=timezone,
+                timezone_str=tz_str,
             )
             
             if is_available:
-                return f"Yes, {consultation_date} at {start_time} for {duration_minutes} minutes is available."
+                return f"Yes, {consultation_date_parsed} at {start_time} for {duration_minutes} minutes is available ({tz_str})."
             else:
                 return f"No, that time is not available: {reason}. Would you like me to suggest some alternative times?"
     
@@ -133,7 +212,6 @@ async def find_available_slots(
     requested_date: str,
     requested_time: str,
     duration_minutes: int,
-    timezone: str = "UTC",
     num_slots: int = 3,
 ) -> str:
     """
@@ -143,11 +221,12 @@ async def find_available_slots(
         requested_date: Preferred date in ISO format (YYYY-MM-DD)
         requested_time: Preferred time in HH:MM format (24-hour)
         duration_minutes: Duration in minutes (15, 30, or 60)
-        timezone: Timezone (e.g., America/New_York)
         num_slots: Number of slots to return (1-10)
     """
+    tz_str = _get_business_tz()
     try:
-        requested_date_parsed = date.fromisoformat(requested_date)
+        # resolve_consultation_date corrects stale/missing years and past dates
+        requested_date_parsed = resolve_consultation_date(requested_date)
         requested_time_parsed = time.fromisoformat(requested_time)
         
         async with get_async_db_session() as db:
@@ -156,7 +235,7 @@ async def find_available_slots(
                 requested_date=requested_date_parsed,
                 requested_time=requested_time_parsed,
                 duration_minutes=duration_minutes,
-                timezone_str=timezone,
+                timezone_str=tz_str,
                 num_slots=num_slots,
                 search_days=7,
             )
@@ -170,7 +249,7 @@ async def find_available_slots(
                     f"{i}. {slot['date']} at {slot['start_time']} ({slot['timezone']})"
                 )
             
-            return f"I found these available slots:\n" + "\n".join(slot_descriptions) + "\nWhich one would you prefer?"
+            return "I found these available slots:\n" + "\n".join(slot_descriptions) + "\nWhich one would you prefer?"
     
     except ValueError as e:
         logger.error(f"Error parsing date/time: {e}")
@@ -198,7 +277,7 @@ async def get_consultations(
                 session=db,
                 phone_number=formatted_phone,
                 status=ConsultationStatus.SCHEDULED,
-                from_date=date.today(),
+                from_date=_today_in_business_tz(),
             )
             
             if not consultations:
@@ -207,7 +286,9 @@ async def get_consultations(
             consultation_list = []
             for consultation in consultations:
                 consultation_list.append(
-                    f"- {consultation.consultation_date} at {consultation.start_time} ({consultation.duration_minutes} min) - {consultation.topic} (ID: {consultation.consultation_id})"
+                    f"- {consultation.consultation_date} at {consultation.start_time} "
+                    f"({consultation.duration_minutes} min) - {consultation.topic} "
+                    f"[{consultation.timezone}] (ID: {consultation.consultation_id})"
                 )
             
             return f"You have {len(consultations)} upcoming consultation(s):\n" + "\n".join(consultation_list)
@@ -224,7 +305,6 @@ async def update_consultation(
     new_duration: int = 0,
     new_topic: str = "",
     new_notes: str = "",
-    timezone: str = "UTC",
 ) -> str:
     """
     Update an existing consultation.
@@ -236,8 +316,8 @@ async def update_consultation(
         new_duration: New duration in minutes (15, 30, or 60)
         new_topic: New topic for the consultation
         new_notes: New notes for the consultation
-        timezone: Timezone
     """
+    tz_str = _get_business_tz()
     try:
         # Parse date/time if provided
         consultation_date_parsed = None
@@ -245,7 +325,8 @@ async def update_consultation(
         end_time = None
         
         if new_date:
-            consultation_date_parsed = date.fromisoformat(new_date)
+            # resolve_consultation_date corrects stale/missing years and past dates
+            consultation_date_parsed = resolve_consultation_date(new_date)
         if new_time:
             start_time_parsed = time.fromisoformat(new_time)
         if new_time and new_duration:
@@ -265,21 +346,20 @@ async def update_consultation(
                 check_date = consultation_date_parsed or existing.consultation_date
                 check_start = start_time_parsed or existing.start_time
                 check_end = end_time or existing.end_time
-                check_tz = timezone
                 
                 is_available, reason = await ConsultationRepo.check_availability(
                     session=db,
                     consultation_date=check_date,
                     start_time=check_start,
                     end_time=check_end,
-                    timezone_str=check_tz,
+                    timezone_str=tz_str,
                     exclude_consultation_id=consultation_id,
                 )
                 
                 if not is_available:
                     return f"The new time slot is not available: {reason}. Would you like me to suggest some alternatives?"
             
-            # Update consultation
+            # Update consultation — always stamp with the current business timezone
             updated = await ConsultationRepo.update_consultation(
                 session=db,
                 consultation_id=consultation_id,
@@ -288,11 +368,15 @@ async def update_consultation(
                 start_time=start_time_parsed,
                 end_time=end_time,
                 duration_minutes=new_duration,
-                timezone_str=timezone if timezone != "UTC" else None,
+                timezone_str=tz_str,
                 notes=new_notes,
             )
             
-            return f"I've updated your consultation {consultation_id}. Your consultation is now scheduled for {updated.consultation_date} at {updated.start_time} ({updated.timezone})."
+            return (
+                f"I've updated your consultation {consultation_id}. Your consultation is now "
+                f"scheduled for {updated.consultation_date} at {updated.start_time} "
+                f"({updated.timezone})."
+            )
     
     except ValueError as e:
         logger.error(f"Error parsing date/time: {e}")
